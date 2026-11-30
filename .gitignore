@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+!.env.example
+credentials.json
+*-api-key.txt
+*.pem
+data/meetings.json
+data/templates.json
+data/recording-*.wav
+.DS_Store

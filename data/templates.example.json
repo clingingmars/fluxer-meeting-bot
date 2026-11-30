@@ -1,0 +1,20 @@
+{
+  "staff": {
+    "label": "Staff meeting",
+    "aliases": ["staff-meeting", "leadership"],
+    "title": "Staff Meeting",
+    "voice": "#Staff Meeting",
+    "notes": "#staff-meeting-notes",
+    "reminders": "#staff-announcements",
+    "ping": "Staff"
+  },
+  "general": {
+    "label": "General meeting",
+    "aliases": ["all-hands", "community"],
+    "title": "General Meeting",
+    "voice": "#General Meeting",
+    "notes": "#meeting-notes",
+    "reminders": "#announcements",
+    "ping": "everyone"
+  }
+}

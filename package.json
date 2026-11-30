@@ -1,0 +1,21 @@
+{
+  "name": "fluxer-meeting-bot",
+  "version": "1.0.0",
+  "private": false,
+  "description": "Self-hosted Fluxer bot for recording meetings, Word notes, scheduling, and reminders",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test:time": "node test-time.mjs"
+  },
+  "dependencies": {
+    "@fluxerjs/core": "^3.4.0",
+    "@fluxerjs/voice": "^3.4.0",
+    "wav": "^1.0.2",
+    "docx": "^9.5.1"
+  }
+}

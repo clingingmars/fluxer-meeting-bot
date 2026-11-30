@@ -1,0 +1,30 @@
+services:
+  meeting-bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+      # Optional: mount an API key file for summaries
+      # - ./openai-api-key.txt:/run/secrets/openai-api-key:ro
+    depends_on:
+      - whisper
+    networks: [meeting]
+
+  whisper:
+    image: fedirz/faster-whisper-server:latest-cpu
+    restart: unless-stopped
+    environment:
+      WHISPER__MODEL: Systran/faster-whisper-base
+      WHISPER__INFERENCE_DEVICE: cpu
+      UVICORN_HOST: 0.0.0.0
+      UVICORN_PORT: "8000"
+    volumes:
+      - whisper-cache:/root/.cache
+    networks: [meeting]
+
+networks:
+  meeting:
+
+volumes:
+  whisper-cache:
