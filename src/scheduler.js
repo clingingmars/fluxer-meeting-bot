@@ -1,4 +1,5 @@
 import {listMeetings, updateMeeting} from './store.js';
+import {getActive} from './recorder.js';
 import {formatWhen} from './time.js';
 import {formatPings} from './mentions.js';
 import {postToAnnounceChannel} from './channelPost.js';
@@ -18,6 +19,23 @@ export function startScheduler(client) {
       if (meeting.status !== 'scheduled') continue;
       const startAt = meeting.startAt;
       if (!startAt) continue;
+
+      // Recording already underway for this meeting — no more reminders / start pings
+      const active = meeting.guildId ? getActive(meeting.guildId) : null;
+      const recordingThis =
+        meeting.status === 'recording' ||
+        meeting.suppressAlerts ||
+        (active?.meetingId && String(active.meetingId) === String(meeting.id));
+      if (recordingThis) {
+        if (!meeting.suppressAlerts || meeting.status === 'scheduled') {
+          updateMeeting(meeting.id, {
+            status: 'recording',
+            suppressAlerts: true,
+            sentStart: meeting.sentStart || now,
+          });
+        }
+        continue;
+      }
 
       for (const minutes of meeting.remindMinutes || DEFAULT_REMINDS) {
         const key = `r${minutes}`;

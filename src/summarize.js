@@ -3,14 +3,16 @@ import fs from 'node:fs';
 function resolveApiKey() {
   for (const file of [
     process.env.OPENAI_API_KEY_FILE,
+    process.env.AXFORGE_API_KEY_FILE,
     '/run/secrets/openai-api-key',
+    '/run/secrets/axforge-api-key',
   ]) {
     if (file && fs.existsSync(file)) {
       const v = fs.readFileSync(file, 'utf8').trim();
       if (v) return v;
     }
   }
-  return (process.env.OPENAI_API_KEY || '').trim();
+  return (process.env.OPENAI_API_KEY || process.env.AXFORGE_API_KEY || '').trim();
 }
 
 const apiKey = resolveApiKey();

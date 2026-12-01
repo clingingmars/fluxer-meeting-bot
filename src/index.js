@@ -1,7 +1,7 @@
 import {Client, Events, parsePrefixCommand, ChannelType} from '@fluxerjs/core';
 import {randomBytes} from 'node:crypto';
 import fs from 'node:fs';
-import {startRecording, stopRecording, getActive} from './recorder.js';
+import {startRecording, stopRecording, rejoinRecording, getActive} from './recorder.js';
 import {transcribeWav} from './stt.js';
 import {summarizeTranscript} from './summarize.js';
 import {addMeeting, getMeeting, listMeetings, removeMeeting, updateMeeting} from './store.js';
@@ -34,6 +34,7 @@ Records voice meetings, saves **Word (.docx)** notes, and schedules reminders.
 2. Run \`${PREFIX}${CMD} start\` (optional: \`voice:#VC\` \`notes:#channel-or-forum\` \`title:Name\`).
 3. Talk as usual.
 4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc (summary + transcript).
+If the bot leaves the VC mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
 
 **Schedule a meeting**
 \`${PREFIX}${CMD} schedule <when> | title:Name | voice:#VC [| reminders:#text] [| notes:#notes] [| ping:Staff]\`
@@ -64,29 +65,7 @@ Default alerts: **7d**, **24h**, **12h**, **60m**, **15m**, and **at start** (sk
 Edit/cancel: meeting creator or a **manager role** (see \`MANAGER_ROLE_NAMES\`). Stop: who started recording, meeting creator, or a manager role.
 
 **Other**
-• \`${PREFIX}${CMD} list\` / \`${PREFIX}${CMD} status\` / \`${PREFIX}${CMD} templates\` / \`${PREFIX}${CMD} cancel <id>\` / \`${PREFIX}${CMD} help\`
-Alias: \`${PREFIX}meet …\```; default: start/stop channel)
-• \`ping:Staff\` — roles to ping on announce/reminders (plain role name, no @, so scheduling does not ping)
-
-Default alerts: **7d**, **24h**, **12h**, **60m**, **15m**, and **at start** (skipped if already past when scheduled).
-**When examples:** \`in 30m\`, \`tomorrow 8pm\`, \`Saturday 8pm\`, \`December 6th 8 PM\`, \`12/6 8pm\`, \`Dec. 6 at 8 p.m.\`
-
-**Example**
-\`${PREFIX}${CMD} schedule tomorrow 3pm | title:Staff sync | reminders:#announcements | notes:#meeting-notes | ping:Staff | voice:#General\`
-\`${PREFIX}${CMD} start notes:#committee-forum title:Budget Review\`
-
-**Templates**
-• \`${PREFIX}${CMD} templates\` — list presets
-• \`${PREFIX}${CMD} schedule staff | December 6th 8 PM\`
-• \`${PREFIX}${CMD} schedule club | December 6th 8 PM\`
-• Or \`template:officer\` / \`template:club\` mixed with other options (overrides win)
-
-**Edit a meeting** (only include fields you want to change)
-\`${PREFIX}${CMD} edit <id> | title:Name | voice:#VC | notes:#notes | reminders:#text | ping:Staff | when:tomorrow 3pm\`
-Edit/cancel: meeting creator or **Officers**. Stop: who started recording, meeting creator, or **Officers**.
-
-**Other**
-• \`${PREFIX}${CMD} list\` / \`${PREFIX}${CMD} status\` / \`${PREFIX}${CMD} templates\` / \`${PREFIX}${CMD} cancel <id>\` / \`${PREFIX}${CMD} help\`
+• \`${PREFIX}${CMD} list\` / \`${PREFIX}${CMD} status\` / \`${PREFIX}${CMD} rejoin\` / \`${PREFIX}${CMD} templates\` / \`${PREFIX}${CMD} cancel <id>\` / \`${PREFIX}${CMD} help\`
 Alias: \`${PREFIX}meet …\``;
 
 function newId() {
@@ -236,7 +215,8 @@ client.on(Events.MessageCreate, async (message) => {
         recLine =
           `Recording **${rec.title || 'Voice meeting'}** in <#${rec.channelId}> since ${formatWhen(rec.startedAt)} (${rec.frames} frames)\n` +
           `  · notes: ${notes}` +
-          (rec.meetingId ? `\n  · scheduled: \`#${rec.meetingId}\`` : '');
+          (rec.meetingId ? `\n  · scheduled: \`#${rec.meetingId}\`` : '') +
+          (rec.dropped ? `\n  · **DROPPED from VC** — run \`!meeting rejoin\`` : '');
       }
       await message.reply({
         content: `**Status**\n${recLine}\n\n**Upcoming**\n${upcoming}`,
@@ -642,6 +622,41 @@ client.on(Events.MessageCreate, async (message) => {
       return;
     }
 
+    if (sub === 'rejoin' || sub === 'reconnect' || sub === 'resume') {
+      if (!message.guildId) {
+        await message.reply('Use this in a community.');
+        return;
+      }
+      const active = getActive(message.guildId);
+      if (!active) {
+        await message.reply('No active recording to rejoin. Use `!meeting start` first.');
+        return;
+      }
+      const linked = active.meetingId ? getMeeting(active.meetingId) : null;
+      const guild = await client.guilds.fetch(message.guildId).catch(() => null);
+      if (!(await canStopRecording(guild, message.author.id, active, linked))) {
+        await message.reply('Only the person who started recording, the meeting creator, or a manager can rejoin this meeting.');
+        return;
+      }
+      const explicit = extractChannelId(rest);
+      let voice = null;
+      if (explicit) {
+        voice = await client.channels.fetch(explicit).catch(() => null);
+      }
+      if (!voice) {
+        voice = await findUserVoiceChannel(client, message.guildId, message.author.id, active.channelId);
+      }
+      await message.reply(`Rejoining <#${(voice || {id: active.channelId}).id}> for **${active.title || 'Voice meeting'}**…`);
+      try {
+        const session = await rejoinRecording(client, {guildId: message.guildId, channel: voice});
+        await message.reply(`Back in <#${session.channelId}>. Recording continues — \`!meeting stop\` when done.`);
+      } catch (err) {
+        console.error(err);
+        await message.reply(`Could not rejoin: ${err.message || err}`);
+      }
+      return;
+    }
+
     if (sub === 'start') {
       if (!message.guildId) {
         await message.reply('Use this in a community.');
@@ -698,6 +713,16 @@ client.on(Events.MessageCreate, async (message) => {
       );
       try {
         await startRecording({client, message, channel: voice, notesChannelId, title, meetingId});
+        if (meetingId) {
+          // Stop schedule alerts — the meeting is already in progress
+          updateMeeting(meetingId, {
+            status: 'recording',
+            suppressAlerts: true,
+            sentStart: Date.now(),
+            recordingStartedAt: Date.now(),
+            recordingStartedBy: message.author.id,
+          });
+        }
       } catch (err) {
         console.error(err);
         await message.reply(`Could not start: ${err.message || err}`);
@@ -725,8 +750,14 @@ client.on(Events.MessageCreate, async (message) => {
       }
       await message.reply('Processing audio (transcribe → summarize)…');
       try {
-        const {text: transcript} = await transcribeWav(session.wavPath);
+        const tr = await transcribeWav(session.wavPath);
+        const transcript = tr.text || '';
         const title = session.title || 'Voice meeting';
+        if (tr.skipped) {
+          await message.reply(
+            'No usable audio was captured for this session (empty recording). Saving notes with that note — if the bot dropped mid-meeting, rejoin/start earlier next time.',
+          );
+        }
         const summary = await summarizeTranscript(transcript, title);
         const notesChannelId = session.notesChannelId || message.channelId;
         const linkedMeeting = session.meetingId ? getMeeting(session.meetingId) : linked;
@@ -759,6 +790,13 @@ client.on(Events.MessageCreate, async (message) => {
       } catch (err) {
         console.error(err);
         await message.reply(`Could not finish notes: ${err.message || err}`);
+        if (session.meetingId) {
+          updateMeeting(session.meetingId, {
+            status: 'completed',
+            notesError: String(err.message || err).slice(0, 500),
+            completedAt: Date.now(),
+          });
+        }
       } finally {
         try {
           if (session.wavPath) fs.unlinkSync(session.wavPath);

@@ -5,6 +5,8 @@ Self-hosted [Fluxer](https://fluxer.app) bot that records voice meetings, posts 
 ## Features
 
 - `!meeting start` / `!meeting stop` — record a VC, transcribe with Whisper, optional LLM summary
+- `!meeting rejoin` — re-attach to VC if the bot drops mid-meeting (also auto-retries once)
+- Skips Whisper on empty recordings so notes still deliver; suppresses schedule alerts after `start`
 - `!meeting schedule <when> | title:… | voice:#…` — announce + timed alerts
 - Configurable notes / reminders channels (including forums), role pings, alert offsets
 - Templates via `data/templates.json`
@@ -63,6 +65,7 @@ Copy `data/templates.example.json` to `data/templates.json` and point channels/r
 | `!meeting help` | Full help |
 | `!meeting start …` | Start recording |
 | `!meeting stop` | Stop, transcribe, deliver notes |
+| `!meeting rejoin` | Rejoin VC for an active recording |
 | `!meeting schedule …` | Schedule + announce |
 | `!meeting edit <id> …` | Partial update |
 | `!meeting list` / `status` / `cancel <id>` / `templates` | Management |
