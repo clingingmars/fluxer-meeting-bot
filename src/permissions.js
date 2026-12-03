@@ -1,9 +1,7 @@
 /** Meeting permission checks: creator, manager roles, or active starter. */
 
 const MANAGER_ROLE_NAMES = (
-  process.env.MANAGER_ROLE_NAMES ||
-  process.env.OFFICER_ROLE_NAMES ||
-  'Admin,Moderator'
+  process.env.MANAGER_ROLE_NAMES || 'Admin,Moderator'
 )
   .split(',')
   .map((s) => s.trim().toLowerCase())
@@ -30,9 +28,6 @@ export async function memberHasManagerRole(guild, userId) {
     return false;
   }
 }
-
-/** @deprecated use memberHasManagerRole */
-export const memberHasOfficerRole = memberHasManagerRole;
 
 export async function canManageMeeting(guild, userId, meeting) {
   if (!userId) return false;
