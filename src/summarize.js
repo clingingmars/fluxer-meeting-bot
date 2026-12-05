@@ -29,6 +29,8 @@ export async function summarizeTranscript(transcript, title = 'Meeting') {
   }
   const prompt = `Summarize this voice-meeting transcript.
 Title: ${title}
+Speakers are labeled by their Fluxer account, as "Name — text" with a timestamp.
+Attribute statements, decisions, and action items to those speakers when the transcript does.
 Return markdown with:
 ## Summary
 ## Key points
@@ -53,7 +55,7 @@ ${transcript.slice(0, 100000)}`;
         {
           role: 'system',
           content:
-            'You write concise meeting notes. Do not invent attendees or decisions that are not in the transcript.',
+            'You write concise meeting notes. Speakers are named from their Fluxer accounts. Attribute quotes and decisions to those speakers. Do not invent attendees, speakers, or decisions that are not in the transcript.',
         },
         {role: 'user', content: prompt},
       ],

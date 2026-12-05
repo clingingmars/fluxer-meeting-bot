@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import {Writer} from 'wav';
 import {getVoiceManager, LiveKitRtcConnection} from '@fluxerjs/voice';
-import {writeWavPath} from './store.js';
+import {speakerWavPath} from './store.js';
+import {noteChunk} from './speakers.js';
 
 /** @type {Map<string, any>} */
 const active = new Map();
@@ -39,41 +40,107 @@ function detachConnection(session) {
   session.connection = null;
 }
 
+function botUserId(session) {
+  return session.client?.user?.id ? String(session.client.user.id) : null;
+}
+
+function ensureTrack(session, participantId, sampleRate) {
+  const id = String(participantId);
+  let track = session.tracks.get(id);
+  if (track) return track;
+  const rate = sampleRate || 48000;
+  const wavPath = speakerWavPath(session.sessionId, id);
+  const out = fs.createWriteStream(wavPath);
+  const writer = new Writer({sampleRate: rate, channels: 1, bitDepth: 16});
+  writer.pipe(out);
+  track = {
+    participantId: id,
+    wavPath,
+    writer,
+    out,
+    sampleRate: rate,
+    samplesWritten: 0,
+    chunks: [],
+  };
+  session.tracks.set(id, track);
+  console.log('recording speaker', id);
+  return track;
+}
+
+function subscribeSpeaker(session, connection, participantId) {
+  const id = String(participantId || '');
+  if (!id || id === botUserId(session)) return;
+  if (session.subscribed.has(id)) return;
+  try {
+    connection.subscribeParticipantAudio(id, {autoResubscribe: true});
+    session.knownSpeakers.add(id);
+    session.subscribed.add(id);
+  } catch (err) {
+    console.error('subscribe speaker failed', id, err);
+  }
+}
+
+function subscribeKnownSpeakers(session, connection) {
+  const ids = new Set(session.knownSpeakers);
+  const present = session.voiceManager.listParticipantsInChannel(session.guildId, session.channelId) || [];
+  for (const id of present) ids.add(String(id));
+  for (const id of ids) subscribeSpeaker(session, connection, id);
+}
+
+function monoSamples(frame) {
+  let samples = frame.samples;
+  if (!samples?.length) return null;
+  const channels = frame.channels || 1;
+  if (channels <= 1) return samples;
+  const mono = new Int16Array(Math.floor(samples.length / channels));
+  for (let i = 0, j = 0; i + channels - 1 < samples.length; i += channels, j++) {
+    let sum = 0;
+    for (let c = 0; c < channels; c++) sum += samples[i + c];
+    mono[j] = sum / channels;
+  }
+  return mono;
+}
+
 function wireAudio(session, connection) {
   if (!(connection instanceof LiveKitRtcConnection)) return;
 
-  const voiceManager = session.voiceManager;
-  const participants = session.participants;
-  const channelId = session.channelId;
-
   stopSubs(session);
-  const subs = voiceManager.subscribeChannelParticipants(channelId);
-  session.subs = subs;
+  // Re-subscribe after a rejoin even if we already know these accounts.
+  session.subscribed.clear();
 
   connection.on('speakerStart', ({participantId}) => {
-    participants.set(participantId, (participants.get(participantId) || 0) + 1);
+    const id = String(participantId || '');
+    if (!id || id === botUserId(session)) return;
+    session.knownSpeakers.add(id);
+    session.participants.set(id, (session.participants.get(id) || 0) + 1);
+    subscribeSpeaker(session, connection, id);
   });
 
   connection.on('audioFrame', (frame) => {
-    if (session.stopRequested || !session.writer) return;
-    let samples = frame.samples;
-    if (frame.channels > 1) {
-      const mono = new Int16Array(samples.length / frame.channels);
-      for (let i = 0, j = 0; i < samples.length; i += frame.channels, j++) {
-        let sum = 0;
-        for (let c = 0; c < frame.channels; c++) sum += samples[i + c];
-        mono[j] = sum / frame.channels;
-      }
-      samples = mono;
+    if (session.stopRequested) return;
+    const participantId = String(frame.participantId || '');
+    if (!participantId || participantId === botUserId(session)) return;
+    const samples = monoSamples(frame);
+    if (!samples?.length) return;
+    const sampleRate = frame.sampleRate || 48000;
+    const track = ensureTrack(session, participantId, sampleRate);
+    if (track.sampleRate !== sampleRate) {
+      console.warn('ignoring sample-rate change', participantId, sampleRate);
+      return;
     }
-    const buf = Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength);
+    const owned = Buffer.from(samples.buffer.slice(samples.byteOffset, samples.byteOffset + samples.byteLength));
+    const meetingMs = Date.now() - session.startedAt;
     try {
-      session.writer.write(buf);
+      track.writer.write(owned);
+      const next = noteChunk(track, {sampleCount: samples.length, meetingMs, sampleRate});
+      track.samplesWritten = next.samplesWritten;
       session.frames += 1;
     } catch (err) {
-      console.error('wav write failed', err);
+      console.error('wav write failed', participantId, err);
     }
   });
+
+  subscribeKnownSpeakers(session, connection);
 
   const onDrop = (reason) => {
     if (session.stopRequested) return;
@@ -160,13 +227,6 @@ export async function startRecording({client, message, channel, notesChannelId =
   const voiceManager = getVoiceManager(client);
   const connection = await voiceManager.join(channel);
   const sessionId = `${guildId}-${Date.now()}`;
-  const wavPath = writeWavPath(sessionId);
-
-  const sampleRate = 48000;
-  const channels = 1;
-  const out = fs.createWriteStream(wavPath);
-  const writer = new Writer({sampleRate, channels, bitDepth: 16});
-  writer.pipe(out);
 
   const session = {
     sessionId,
@@ -178,12 +238,12 @@ export async function startRecording({client, message, channel, notesChannelId =
     meetingId: meetingId || null,
     startedBy: message.author.id,
     startedAt: Date.now(),
-    wavPath,
     connection,
     voiceManager,
     client,
-    writer,
-    out,
+    tracks: new Map(),
+    knownSpeakers: new Set(),
+    subscribed: new Set(),
     participants: new Map(),
     frames: 0,
     subs: [],
@@ -191,6 +251,7 @@ export async function startRecording({client, message, channel, notesChannelId =
     dropped: false,
     rejoining: false,
     autoRejoinAttempted: false,
+    wavPaths: [],
   };
 
   wireAudio(session, connection);
@@ -206,12 +267,22 @@ export async function stopRecording(guildId) {
 
   detachConnection(session);
 
-  await new Promise((resolve) => {
-    session.writer.end();
-    session.out.on('finish', resolve);
-    session.out.on('close', resolve);
+  const openTracks = [...session.tracks.values()];
+  await Promise.all(openTracks.map((track) => new Promise((resolve) => {
+    track.writer.end();
+    track.out.on('finish', resolve);
+    track.out.on('close', resolve);
     setTimeout(resolve, 2000);
-  });
+  })));
+
+  session.wavPaths = openTracks.map((track) => track.wavPath);
+  session.tracks = openTracks.map((track) => ({
+    participantId: track.participantId,
+    wavPath: track.wavPath,
+    sampleRate: track.sampleRate,
+    samplesWritten: track.samplesWritten,
+    chunks: track.chunks,
+  }));
 
   try {
     session.voiceManager.leave(guildId);

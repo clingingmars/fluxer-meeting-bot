@@ -63,3 +63,10 @@ export function writeWavPath(sessionId) {
   ensure();
   return path.join(dataDir, `recording-${sessionId}.wav`);
 }
+
+/** One WAV per Fluxer account so speech can be attributed. */
+export function speakerWavPath(sessionId, participantId) {
+  ensure();
+  const safe = String(participantId).replace(/[^\w.-]+/g, '_').slice(0, 32) || 'unknown';
+  return path.join(dataDir, `recording-${sessionId}-${safe}.wav`);
+}

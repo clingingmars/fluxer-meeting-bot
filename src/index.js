@@ -2,8 +2,8 @@ import {Client, Events, parsePrefixCommand, ChannelType} from '@fluxerjs/core';
 import {randomBytes} from 'node:crypto';
 import fs from 'node:fs';
 import {startRecording, stopRecording, rejoinRecording, getActive} from './recorder.js';
-import {transcribeWav} from './stt.js';
 import {summarizeTranscript} from './summarize.js';
+import {buildSpeakerTranscript} from './transcript.js';
 import {addMeeting, getMeeting, listMeetings, removeMeeting, updateMeeting} from './store.js';
 import {formatWhen, parseWhen} from './time.js';
 import {startScheduler, announceScheduled} from './scheduler.js';
@@ -33,7 +33,7 @@ Records voice meetings, saves **Word (.docx)** notes, and schedules reminders.
 1. Join a voice channel.
 2. Run \`${PREFIX}${CMD} start\` (optional: \`voice:#VC\` \`notes:#channel-or-forum\` \`title:Name\`).
 3. Talk as usual.
-4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc (summary + transcript).
+4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc. The transcript and summary name each speaker by their Fluxer account.
 If the bot leaves the VC mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
 
 **Schedule a meeting**
@@ -750,10 +750,10 @@ client.on(Events.MessageCreate, async (message) => {
       }
       await message.reply('Processing audio (transcribe → summarize)…');
       try {
-        const tr = await transcribeWav(session.wavPath);
+        const tr = await buildSpeakerTranscript(client, session);
         const transcript = tr.text || '';
         const title = session.title || 'Voice meeting';
-        if (tr.skipped) {
+        if (tr.reason === 'empty_audio') {
           await message.reply(
             'No usable audio was captured for this session (empty recording). Saving notes with that note — if the bot dropped mid-meeting, rejoin/start earlier next time.',
           );
@@ -798,10 +798,12 @@ client.on(Events.MessageCreate, async (message) => {
           });
         }
       } finally {
-        try {
-          if (session.wavPath) fs.unlinkSync(session.wavPath);
-        } catch (err) {
-          console.error('wav cleanup failed', err);
+        for (const wavPath of session.wavPaths || []) {
+          try {
+            if (wavPath) fs.unlinkSync(wavPath);
+          } catch (err) {
+            console.error('wav cleanup failed', wavPath, err);
+          }
         }
       }
       return;
