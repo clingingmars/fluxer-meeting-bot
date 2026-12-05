@@ -11,6 +11,8 @@ import {parseScheduleOptions, parseStartOptions, parseRemindOffsets, resolvePing
 import {deliverNotes} from './deliverNotes.js';
 import {canManageMeeting, canStopRecording} from './permissions.js';
 import {applyTemplate, listTemplates, resolveTemplateKey, formatTemplateSummary, getTemplate} from './templates.js';
+import {noteVoiceState, replaceGuildVoiceStates, voiceChannelFor} from './voicePresence.js';
+import {maybeAutoStartFromVoice} from './autostart.js';
 
 const PREFIX = process.env.BOT_PREFIX || '!';
 const CMD = (process.env.COMMAND_NAME || 'meeting').toLowerCase();
@@ -35,6 +37,7 @@ Records voice meetings, saves **Word (.docx)** notes, and schedules reminders.
 3. Talk as usual.
 4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc. The transcript and summary name each speaker by their Fluxer account.
 If the bot leaves the VC mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
+A scheduled meeting starts on its own when its creator, or someone with a role that meeting pings, is in its voice channel. That begins up to **30 minutes** before the start time. \`!meeting stop\` still ends it.
 
 **Schedule a meeting**
 \`${PREFIX}${CMD} schedule <when> | title:Name | voice:#VC [| reminders:#text] [| notes:#notes] [| ping:Staff]\`
@@ -77,7 +80,7 @@ async function findUserVoiceChannel(client, guildId, userId, explicitChannelId =
     const ch = await client.channels.fetch(explicitChannelId).catch(() => null);
     if (ch && (ch.type === ChannelType.GuildVoice || ch.type === 2)) return ch;
   }
-  const tracked = voicePresence.get(presenceKey(guildId, userId));
+  const tracked = voiceChannelFor(guildId, userId);
   if (tracked) {
     const ch = await client.channels.fetch(tracked).catch(() => null);
     if (ch) return ch;
@@ -103,24 +106,32 @@ function extractChannelId(args) {
 
 const client = await Client.fromDiscovery(INSTANCE);
 
-/** @type {Map<string, string>} guildId:userId -> voiceChannelId */
-const voicePresence = new Map();
-
-function presenceKey(guildId, userId) {
-  return `${guildId}:${userId}`;
+function applyVoiceState(data) {
+  const guildId = data.guild_id || data.guildId;
+  const userId = data.user_id || data.userId || data.member?.user?.id;
+  const channelId = data.channel_id || data.channelId || null;
+  if (!guildId || !userId) return null;
+  noteVoiceState(guildId, userId, channelId);
+  return {guildId: String(guildId), userId: String(userId), channelId: channelId ? String(channelId) : null};
 }
 
 client.on(Events.VoiceStateUpdate, (data) => {
   try {
-    const guildId = data.guild_id || data.guildId;
-    const userId = data.user_id || data.userId || data.member?.user?.id;
-    const channelId = data.channel_id || data.channelId || null;
-    if (!guildId || !userId) return;
-    const key = presenceKey(guildId, userId);
-    if (channelId) voicePresence.set(key, String(channelId));
-    else voicePresence.delete(key);
+    const state = applyVoiceState(data);
+    if (state?.channelId) {
+      maybeAutoStartFromVoice(client, state).catch((err) => console.error('auto-start voice', err));
+    }
   } catch (err) {
     console.error('voice state track error', err);
+  }
+});
+
+client.on(Events.VoiceStatesSync, (data) => {
+  try {
+    const guildId = data.guildId || data.guild_id;
+    replaceGuildVoiceStates(guildId, data.voiceStates || data.voice_states || []);
+  } catch (err) {
+    console.error('voice state sync error', err);
   }
 });
 
@@ -642,6 +653,7 @@ client.on(Events.MessageCreate, async (message) => {
           alertsNote +
           pingNote +
           tplNote +
+          ' Recording starts on its own if you, or someone with a pinged role, are in that voice channel from 30 minutes before the start time.' +
           (announced ? '' : '\n_(Could not post the schedule announcement — check bot permissions in that channel.)_'),
         allowedMentions: NO_PING_MENTIONS,
       });

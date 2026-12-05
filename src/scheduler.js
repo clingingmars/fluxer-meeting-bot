@@ -3,6 +3,7 @@ import {getActive} from './recorder.js';
 import {formatWhen} from './time.js';
 import {formatPings} from './mentions.js';
 import {postToAnnounceChannel} from './channelPost.js';
+import {maybeAutoStart} from './autostart.js';
 
 // 7d, 24h, 12h, 60m, 15m (minutes)
 const DEFAULT_REMINDS = (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,60,15')
@@ -16,7 +17,7 @@ export function startScheduler(client) {
     const now = Date.now();
     const meetings = listMeetings();
     for (const meeting of meetings) {
-      if (meeting.status !== 'scheduled') continue;
+      if (!['scheduled', 'notified'].includes(meeting.status)) continue;
       const startAt = meeting.startAt;
       if (!startAt) continue;
 
@@ -36,6 +37,14 @@ export function startScheduler(client) {
         }
         continue;
       }
+
+      if (await maybeAutoStart(client, meeting)) continue;
+
+      if (now > startAt + 24 * 3600_000) {
+        updateMeeting(meeting.id, {status: 'past'});
+        continue;
+      }
+      if (meeting.status !== 'scheduled') continue;
 
       for (const minutes of meeting.remindMinutes || DEFAULT_REMINDS) {
         const key = `r${minutes}`;
@@ -63,10 +72,6 @@ export function startScheduler(client) {
         } catch (err) {
           console.error('start ping failed', meeting.id, err);
         }
-      }
-
-      if (now > startAt + 24 * 3600_000) {
-        updateMeeting(meeting.id, {status: 'past'});
       }
     }
   };
@@ -107,7 +112,7 @@ async function sendReminder(client, meeting, minutes) {
   const vc = meeting.voiceChannelId ? ` Voice: <#${meeting.voiceChannelId}>.` : '';
   const content =
     `⏰ **Reminder:** “${meeting.title}” starts in **${minutes} min** (${formatWhen(meeting.startAt)}). ${who}${vc}\n` +
-    `When it begins, join the VC and run \`!meeting start\` to record notes.`;
+    `Recording starts on its own if the creator or a pinged role is in that voice channel (from 30 minutes before). Otherwise join and run \`!meeting start\`.`;
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: allowedMentionsFor(meeting),
@@ -126,7 +131,7 @@ async function sendStart(client, meeting) {
   const vc = meeting.voiceChannelId ? ` → <#${meeting.voiceChannelId}>` : '';
   const content =
     `🟢 **Meeting now:** “${meeting.title}”${vc}\n${who}\n` +
-    `Run \`!meeting start\` in a text channel while in the VC to transcribe & summarize.`;
+    `If you created this meeting or have a pinged role, join the voice channel and recording starts on its own. Otherwise run \`!meeting start\` from that channel.`;
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: allowedMentionsFor(meeting),
@@ -148,7 +153,8 @@ export async function announceScheduled(client, meeting) {
     `📅 **Meeting scheduled:** “${meeting.title}”\n` +
     `When: **${formatWhen(meeting.startAt)}**${vc}${notes}\n` +
     `${who}\n` +
-    `_Alerts: ${formatAlertList(meeting)}._ · \`#${meeting.id}\``;
+    `_Alerts: ${formatAlertList(meeting)}._ · \`#${meeting.id}\`\n` +
+    `_Recording starts on its own if the creator or a pinged role is in the voice channel, from 30 minutes before the start time._`;
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: allowedMentionsFor(meeting),
