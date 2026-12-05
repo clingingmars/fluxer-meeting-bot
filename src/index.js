@@ -125,7 +125,7 @@ client.on(Events.VoiceStateUpdate, (data) => {
 });
 
 function profileBio() {
-  return `Records voice meetings and posts notes. Try \`${PREFIX}${CMD} help\``;
+  return `Meeting notifications and written notes. Try \`${PREFIX}${CMD} help\``;
 }
 
 /** Server profile line, same shape as the retention bot's bio. */
