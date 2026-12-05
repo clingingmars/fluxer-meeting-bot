@@ -124,6 +124,31 @@ client.on(Events.VoiceStateUpdate, (data) => {
   }
 });
 
+function profileBio() {
+  return `Records voice meetings and posts notes. Try \`${PREFIX}${CMD} help\``;
+}
+
+/** Server profile line, same shape as the retention bot's bio. */
+async function publishProfileBio() {
+  const bio = profileBio();
+  let guilds = client.guilds?.cache ? [...client.guilds.cache.values()] : [];
+  if (!guilds.length && client.guilds?.fetch) {
+    const fetched = await client.guilds.fetch().catch(() => null);
+    if (fetched?.values) guilds = [...fetched.values()];
+    else if (Array.isArray(fetched)) guilds = fetched;
+  }
+  for (const guild of guilds) {
+    try {
+      const me = await guild.members.fetchMe();
+      if (me?.bio === bio) continue;
+      await me.edit({bio});
+      console.log('set member bio', guild.id);
+    } catch (err) {
+      console.error('member bio failed', guild?.id, err?.message || err);
+    }
+  }
+}
+
 client.on(Events.Ready, () => {
   console.log(`Logged in as ${client.user?.username} (${client.user?.id})`);
   try {
@@ -135,6 +160,7 @@ client.on(Events.Ready, () => {
   } catch (err) {
     console.error('setPresence failed', err);
   }
+  publishProfileBio().catch((err) => console.error('profile bio failed', err));
   startScheduler(client);
 });
 
