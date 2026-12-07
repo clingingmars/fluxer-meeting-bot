@@ -20,5 +20,8 @@ if (!fallback.startsWith('Meeting notes — ')) {
 
 const long = notesForumPostName('x'.repeat(120), ms);
 if (long.length > 100) throw new Error(`forum title too long: ${long.length}`);
+if (!long.endsWith(' — December 6, 2026')) {
+  throw new Error(`long title must keep the date: ${long}`);
+}
 
 console.log('notes forum title tests ok');

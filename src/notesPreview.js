@@ -6,10 +6,13 @@
 import {formatNotesDate} from './time.js';
 
 /** Forum post title: meeting name plus month, day, and year. */
-export function notesForumPostName(title, startedAt = Date.now()) {
-  const base = String(title || 'Meeting notes').trim() || 'Meeting notes';
+export function notesForumPostName(title, startedAt = Date.now(), maxLen = 100) {
   const date = formatNotesDate(startedAt);
-  return `${base} — ${date}`.slice(0, 100);
+  const suffix = ` — ${date}`;
+  const room = Math.max(1, maxLen - suffix.length);
+  let base = String(title || 'Meeting notes').trim() || 'Meeting notes';
+  if (base.length > room) base = base.slice(0, room).trimEnd();
+  return `${base}${suffix}`;
 }
 
 /**
