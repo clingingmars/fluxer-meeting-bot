@@ -13,6 +13,15 @@ if (humansPresent(['bot'], 'bot')) throw new Error('bot alone is not a human');
 if (!humansPresent(['alice'], 'bot')) throw new Error('alice should count');
 if (!humansPresent(['bot', 'alice'], 'bot')) throw new Error('alice with bot should count');
 if (humansPresent([null, '', 'bot'], 'bot')) throw new Error('blank ids should not count');
+if (humansPresent(['meeting-bot', 'music-bot'], ['meeting-bot', 'music-bot'])) {
+  throw new Error('other bots should not count as humans');
+}
+if (humansPresent(['meeting-bot', 'music-bot', 'alice'], new Set(['meeting-bot', 'music-bot'])) !== true) {
+  throw new Error('human with other bots should still count');
+}
+if (humansPresent(['music-bot'], ['meeting-bot', 'music-bot'])) {
+  throw new Error('music bot alone should not count as human');
+}
 
 const now = Date.UTC(2026, 11, 6, 20, 0, 0);
 if (shouldAutoStop({emptySince: null, now})) throw new Error('null emptySince should not stop');

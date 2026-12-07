@@ -100,7 +100,7 @@ export async function maybeAutoStart(client, meeting, preferredUserId = null) {
       recordingStartedAt: Date.now(),
       recordingStartedBy: userId,
     });
-    syncAutoStopForSession(client, session);
+    await syncAutoStopForSession(client, session);
     await announceAutoStart(client, fresh, userId);
     console.log('auto-started', fresh.id, 'because', userId);
     return true;
