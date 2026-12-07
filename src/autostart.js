@@ -6,6 +6,7 @@ import {postToAnnounceChannel} from './channelPost.js';
 import {NO_PING_MENTIONS} from './mentions.js';
 import {usersInChannel} from './voicePresence.js';
 import {inAutoStartWindow, userTriggersAutoStart} from './autostartRules.js';
+import {syncAutoStopForSession} from './autostop.js';
 
 export {inAutoStartWindow, userTriggersAutoStart, AUTO_START_EARLY_MS} from './autostartRules.js';
 
@@ -46,7 +47,7 @@ async function announceAutoStart(client, meeting, userId) {
     `🎙️ **Recording started:** “${meeting.title}”\n` +
     `<@${userId}> is in <#${meeting.voiceChannelId}>, so this meeting is being recorded.` +
     `${notes}\n` +
-    `Run \`!meeting stop\` when it is over.`;
+    `Run \`!meeting stop\` when it is over (or leave the voice channel empty for 5 minutes).`;
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: {...NO_PING_MENTIONS, users: [String(userId)]},
@@ -80,7 +81,7 @@ export async function maybeAutoStart(client, meeting, preferredUserId = null) {
       console.error('auto-start voice channel missing', fresh.id, fresh.voiceChannelId);
       return false;
     }
-    await startRecording({
+    const session = await startRecording({
       client,
       message: {
         guildId: fresh.guildId,
@@ -99,6 +100,7 @@ export async function maybeAutoStart(client, meeting, preferredUserId = null) {
       recordingStartedAt: Date.now(),
       recordingStartedBy: userId,
     });
+    syncAutoStopForSession(client, session);
     await announceAutoStart(client, fresh, userId);
     console.log('auto-started', fresh.id, 'because', userId);
     return true;

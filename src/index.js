@@ -1,18 +1,16 @@
 import {Client, Events, parsePrefixCommand, ChannelType} from '@fluxerjs/core';
 import {randomBytes} from 'node:crypto';
-import fs from 'node:fs';
 import {startRecording, stopRecording, rejoinRecording, getActive} from './recorder.js';
-import {summarizeTranscript} from './summarize.js';
-import {buildSpeakerTranscript} from './transcript.js';
 import {addMeeting, getMeeting, listMeetings, removeMeeting, updateMeeting} from './store.js';
 import {formatWhen, parseWhen} from './time.js';
 import {startScheduler, announceScheduled} from './scheduler.js';
 import {parseScheduleOptions, parseStartOptions, parseRemindOffsets, resolvePingRoles, resolveChannelRef, formatMeetingOptions, formatPingLabelsSafe, NO_PING_MENTIONS} from './mentions.js';
-import {deliverNotes} from './deliverNotes.js';
 import {canManageMeeting, canStopRecording} from './permissions.js';
 import {applyTemplate, listTemplates, resolveTemplateKey, formatTemplateSummary, getTemplate} from './templates.js';
 import {noteVoiceState, replaceGuildVoiceStates, voiceChannelFor} from './voicePresence.js';
 import {maybeAutoStartFromVoice} from './autostart.js';
+import {clearAutoStop, onVoicePresenceChange, syncAutoStopForSession} from './autostop.js';
+import {finalizeRecordingSession} from './finishRecording.js';
 
 const PREFIX = process.env.BOT_PREFIX || '!';
 const CMD = (process.env.COMMAND_NAME || 'meeting').toLowerCase();
@@ -36,6 +34,7 @@ Records voice meetings, saves **Word (.docx)** notes, and schedules reminders.
 2. Run \`${PREFIX}${CMD} start\` (optional: \`voice:#VC\` \`notes:#channel-or-forum\` \`title:Name\`).
 3. Talk as usual.
 4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc. The transcript and summary name each speaker by their Fluxer account.
+Recording also stops on its own after **5 minutes** with no one left in the voice channel (the bot alone does not count).
 If the bot leaves the VC mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
 A scheduled meeting starts on its own when its creator, or someone with a role that meeting pings, is in its voice channel. That begins up to **30 minutes** before the start time. \`!meeting stop\` still ends it.
 
@@ -121,6 +120,7 @@ client.on(Events.VoiceStateUpdate, (data) => {
     if (state?.channelId) {
       maybeAutoStartFromVoice(client, state).catch((err) => console.error('auto-start voice', err));
     }
+    if (state?.guildId) onVoicePresenceChange(client, {guildId: state.guildId});
   } catch (err) {
     console.error('voice state track error', err);
   }
@@ -130,6 +130,7 @@ client.on(Events.VoiceStatesSync, (data) => {
   try {
     const guildId = data.guildId || data.guild_id;
     replaceGuildVoiceStates(guildId, data.voiceStates || data.voice_states || []);
+    if (guildId) onVoicePresenceChange(client, {guildId: String(guildId)});
   } catch (err) {
     console.error('voice state sync error', err);
   }
@@ -687,6 +688,7 @@ client.on(Events.MessageCreate, async (message) => {
       await message.reply(`Rejoining <#${(voice || {id: active.channelId}).id}> for **${active.title || 'Voice meeting'}**…`);
       try {
         const session = await rejoinRecording(client, {guildId: message.guildId, channel: voice});
+        syncAutoStopForSession(client, session);
         await message.reply(`Back in <#${session.channelId}>. Recording continues — \`!meeting stop\` when done.`);
       } catch (err) {
         console.error(err);
@@ -750,7 +752,7 @@ client.on(Events.MessageCreate, async (message) => {
         `Joining <#${voice.id}> and recording **${title}**… notes → <#${notesChannelId}>. Say \`!meeting stop\` when done.`,
       );
       try {
-        await startRecording({client, message, channel: voice, notesChannelId, title, meetingId});
+        const session = await startRecording({client, message, channel: voice, notesChannelId, title, meetingId});
         if (meetingId) {
           // Stop schedule alerts — the meeting is already in progress
           updateMeeting(meetingId, {
@@ -761,6 +763,7 @@ client.on(Events.MessageCreate, async (message) => {
             recordingStartedBy: message.author.id,
           });
         }
+        syncAutoStopForSession(client, session);
       } catch (err) {
         console.error(err);
         await message.reply(`Could not start: ${err.message || err}`);
@@ -781,69 +784,16 @@ client.on(Events.MessageCreate, async (message) => {
         await message.reply('Only the person who started recording, the meeting creator, or a manager can stop this meeting.');
         return;
       }
+      clearAutoStop(message.guildId);
       const session = await stopRecording(message.guildId);
       if (!session) {
         await message.reply('No active recording here.');
         return;
       }
       await message.reply('Processing audio (transcribe → summarize)…');
-      try {
-        const tr = await buildSpeakerTranscript(client, session);
-        const transcript = tr.text || '';
-        const title = session.title || 'Voice meeting';
-        if (tr.reason === 'empty_audio') {
-          await message.reply(
-            'No usable audio was captured for this session (empty recording). Saving notes with that note — if the bot dropped mid-meeting, rejoin/start earlier next time.',
-          );
-        }
-        const summary = await summarizeTranscript(transcript, title);
-        const notesChannelId = session.notesChannelId || message.channelId;
-        const linkedMeeting = session.meetingId ? getMeeting(session.meetingId) : linked;
-        const delivered = await deliverNotes(client, {
-          notesChannelId,
-          title,
-          summary,
-          transcript: transcript.trim() || '_No speech detected._',
-          startedAt: session.startedAt,
-          // Append to the schedule/reminder forum post when notes target that forum
-          threadId: linkedMeeting?.announceThreadId || null,
-        });
-        let where;
-        if (delivered.reusedAnnounceThread && delivered.threadId) {
-          where = `the meeting post in <#${delivered.channelId}>`;
-        } else if (delivered.threadId) {
-          where = `forum post in <#${delivered.channelId}>`;
-        } else {
-          where = `<#${delivered.channelId}>`;
-        }
-        await message.reply(`Notes saved as a Word document in ${where}.`);
-        if (session.meetingId) {
-          updateMeeting(session.meetingId, {
-            status: 'completed',
-            notesChannelId,
-            notesThreadId: delivered.threadId || null,
-            completedAt: Date.now(),
-          });
-        }
-      } catch (err) {
-        console.error(err);
-        await message.reply(`Could not finish notes: ${err.message || err}`);
-        if (session.meetingId) {
-          updateMeeting(session.meetingId, {
-            status: 'completed',
-            notesError: String(err.message || err).slice(0, 500),
-            completedAt: Date.now(),
-          });
-        }
-      } finally {
-        for (const wavPath of session.wavPaths || []) {
-          try {
-            if (wavPath) fs.unlinkSync(wavPath);
-          } catch (err) {
-            console.error('wav cleanup failed', wavPath, err);
-          }
-        }
-      }
+      await finalizeRecordingSession(client, session, {
+        notify: (content) => message.reply(content),
+      });
       return;
     }
 

@@ -11,6 +11,10 @@ export function getActive(guildId) {
   return active.get(guildId) || null;
 }
 
+export function listActive() {
+  return [...active.values()];
+}
+
 function stopSubs(session) {
   for (const sub of session.subs || []) {
     try {

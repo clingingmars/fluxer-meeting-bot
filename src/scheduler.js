@@ -4,6 +4,7 @@ import {formatWhen} from './time.js';
 import {formatPings} from './mentions.js';
 import {postToAnnounceChannel} from './channelPost.js';
 import {maybeAutoStart} from './autostart.js';
+import {checkAutoStops} from './autostop.js';
 
 // 7d, 24h, 12h, 60m, 15m (minutes)
 const DEFAULT_REMINDS = (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,60,15')
@@ -14,6 +15,8 @@ const DEFAULT_REMINDS = (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,6
 
 export function startScheduler(client) {
   const tick = async () => {
+    await checkAutoStops(client);
+
     const now = Date.now();
     const meetings = listMeetings();
     for (const meeting of meetings) {
