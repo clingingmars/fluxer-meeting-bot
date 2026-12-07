@@ -2,6 +2,7 @@ import {ChannelType, AttachmentBuilder} from '@fluxerjs/core';
 import {buildMeetingDocx, notesFileName} from './docxNotes.js';
 import {formatWhen} from './time.js';
 import {isForumChannel, isThreadChannel, meetingForumTagIds} from './channelPost.js';
+import {formatNotesPostPreview} from './notesPreview.js';
 
 function channelType(ch) {
   return Number(ch?.type);
@@ -67,12 +68,11 @@ export async function deliverNotes(client, {
     contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   });
 
-  const preview = String(summary || '').trim();
-  const short = preview.length > 900 ? `${preview.slice(0, 900)}…` : preview;
+  const preview = formatNotesPostPreview(summary);
   const content =
     `📝 **Meeting notes:** ${title || 'Voice meeting'}\n` +
     `When: ${whenLabel}\n\n` +
-    (short ? `**Summary**\n${short}\n\n` : '') +
+    (preview ? `${preview}\n\n` : '') +
     `_Full summary + transcript attached as Word document._`;
 
   const existing = await resolveNotesThread(client, {notesChannelId, threadId});

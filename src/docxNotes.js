@@ -51,7 +51,7 @@ export async function buildMeetingDocx({title, whenLabel, summary, transcript}) 
           }),
           new Paragraph({
             heading: HeadingLevel.HEADING_1,
-            children: [new TextRun('Summary')],
+            children: [new TextRun('Notes')],
           }),
           ...parasFromText(summary || '_No summary._'),
           new Paragraph({
