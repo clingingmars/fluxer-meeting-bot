@@ -12,6 +12,16 @@ export function formatWhen(ms) {
   }).format(new Date(ms));
 }
 
+/** Calendar date for notes forum post titles (month, day, year). */
+export function formatNotesDate(ms = Date.now()) {
+  return new Intl.DateTimeFormat('en-US', {
+    timeZone: TZ,
+    month: 'long',
+    day: 'numeric',
+    year: 'numeric',
+  }).format(new Date(ms));
+}
+
 const MONTHS = {
   jan: 0, january: 0,
   feb: 1, february: 1,

@@ -2,15 +2,10 @@ import {ChannelType, AttachmentBuilder} from '@fluxerjs/core';
 import {buildMeetingDocx, notesFileName} from './docxNotes.js';
 import {formatWhen} from './time.js';
 import {isForumChannel, isThreadChannel, meetingForumTagIds} from './channelPost.js';
-import {formatNotesPostPreview} from './notesPreview.js';
+import {formatNotesPostPreview, notesForumPostName} from './notesPreview.js';
 
 function channelType(ch) {
   return Number(ch?.type);
-}
-
-function postName(title) {
-  const base = String(title || 'Meeting notes').slice(0, 90);
-  return base || 'Meeting notes';
 }
 
 function isTextLike(type) {
@@ -102,7 +97,7 @@ export async function deliverNotes(client, {
     }
     const appliedTags = meetingForumTagIds(channel);
     const createOpts = {
-      name: postName(title),
+      name: notesForumPostName(title, startedAt || Date.now()),
       message: {content, files: [file]},
     };
     if (appliedTags) createOpts.appliedTags = appliedTags;
