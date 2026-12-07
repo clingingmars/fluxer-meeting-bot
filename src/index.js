@@ -120,7 +120,11 @@ client.on(Events.VoiceStateUpdate, (data) => {
     if (state?.channelId) {
       maybeAutoStartFromVoice(client, state).catch((err) => console.error('auto-start voice', err));
     }
-    if (state?.guildId) onVoicePresenceChange(client, {guildId: state.guildId});
+    if (state?.guildId) {
+      onVoicePresenceChange(client, {guildId: state.guildId}).catch((err) =>
+        console.error('auto-stop voice', err),
+      );
+    }
   } catch (err) {
     console.error('voice state track error', err);
   }
@@ -130,7 +134,11 @@ client.on(Events.VoiceStatesSync, (data) => {
   try {
     const guildId = data.guildId || data.guild_id;
     replaceGuildVoiceStates(guildId, data.voiceStates || data.voice_states || []);
-    if (guildId) onVoicePresenceChange(client, {guildId: String(guildId)});
+    if (guildId) {
+      onVoicePresenceChange(client, {guildId: String(guildId)}).catch((err) =>
+        console.error('auto-stop voice sync', err),
+      );
+    }
   } catch (err) {
     console.error('voice state sync error', err);
   }
@@ -688,7 +696,7 @@ client.on(Events.MessageCreate, async (message) => {
       await message.reply(`Rejoining <#${(voice || {id: active.channelId}).id}> for **${active.title || 'Voice meeting'}**…`);
       try {
         const session = await rejoinRecording(client, {guildId: message.guildId, channel: voice});
-        syncAutoStopForSession(client, session);
+        await syncAutoStopForSession(client, session);
         await message.reply(`Back in <#${session.channelId}>. Recording continues — \`!meeting stop\` when done.`);
       } catch (err) {
         console.error(err);
@@ -763,7 +771,7 @@ client.on(Events.MessageCreate, async (message) => {
             recordingStartedBy: message.author.id,
           });
         }
-        syncAutoStopForSession(client, session);
+        await syncAutoStopForSession(client, session);
       } catch (err) {
         console.error(err);
         await message.reply(`Could not start: ${err.message || err}`);

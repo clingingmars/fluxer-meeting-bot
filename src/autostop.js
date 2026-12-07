@@ -16,7 +16,7 @@ const timers = new Map();
 /** @type {Set<string>} */
 const stopping = new Set();
 
-function botId(client) {
+function botSelfId(client) {
   return client?.user?.id ? String(client.user.id) : null;
 }
 
@@ -34,10 +34,49 @@ export function clearAutoStop(guildId) {
   timers.delete(id);
 }
 
-function isRecordingChannelEmpty(client, session) {
+function sessionStillRecording(session) {
+  if (!session?.guildId) return false;
+  if (session.stopRequested || session.rejoining) return false;
+  return getActive(session.guildId) === session;
+}
+
+/**
+ * Resolve bot vs human for present users, re-snapshotting presence after awaits
+ * so a join/leave during member lookups cannot arm or stop from a stale view.
+ */
+async function isRecordingChannelEmpty(client, session) {
   if (!session?.guildId || !session.channelId) return false;
-  const present = usersInChannel(session.guildId, session.channelId);
-  return !humansPresent(present, botId(client));
+
+  /** @type {Map<string, boolean>} */
+  const classified = new Map();
+  const self = botSelfId(client);
+  if (self) classified.set(self, true);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!sessionStillRecording(session)) return false;
+
+    const present = usersInChannel(session.guildId, session.channelId).map(String).filter(Boolean);
+    const unknown = present.filter((id) => !classified.has(id));
+    if (unknown.length) {
+      const guild = await client.guilds?.fetch?.(session.guildId).catch(() => null);
+      for (const id of unknown) {
+        if (!guild?.members?.resolve) {
+          // Can't classify — treat as human so we do not false-stop.
+          classified.set(id, false);
+          continue;
+        }
+        const member = await guild.members.resolve(String(id)).catch(() => null);
+        classified.set(id, Boolean(member?.user?.bot));
+      }
+      continue; // presence may have changed while we awaited
+    }
+
+    const bots = [...classified.entries()].filter(([, isBot]) => isBot).map(([id]) => id);
+    return !humansPresent(present, bots);
+  }
+
+  // Presence kept changing while classifying — skip this tick; scheduler retries.
+  return false;
 }
 
 function armAutoStop(client, guildId) {
@@ -55,22 +94,27 @@ function armAutoStop(client, guildId) {
 }
 
 /** Arm or clear the empty-channel timer for one active recording. */
-export function syncAutoStopForSession(client, session) {
+export async function syncAutoStopForSession(client, session) {
   if (!session?.guildId) return;
   const id = String(session.guildId);
   if (stopping.has(id) || session.stopRequested) return;
-  if (isRecordingChannelEmpty(client, session)) armAutoStop(client, id);
+  const empty = await isRecordingChannelEmpty(client, session);
+  // Re-check after awaits: manual stop, rejoin, or a newer session may have won.
+  if (stopping.has(id) || !sessionStillRecording(session)) return;
+  if (empty) armAutoStop(client, id);
   else clearAutoStop(id);
 }
 
 /** Re-check active recordings after a voice join/leave/sync. */
-export function onVoicePresenceChange(client, {guildId} = {}) {
+export async function onVoicePresenceChange(client, {guildId} = {}) {
   if (guildId) {
     const session = getActive(guildId);
-    if (session) syncAutoStopForSession(client, session);
+    if (session) await syncAutoStopForSession(client, session);
     return;
   }
-  for (const session of listActive()) syncAutoStopForSession(client, session);
+  for (const session of listActive()) {
+    await syncAutoStopForSession(client, session);
+  }
 }
 
 async function notifyChannel(client, channelId, content) {
@@ -109,9 +153,25 @@ async function makeNotifier(client, session) {
   };
 }
 
+async function finalizeAutoStop(client, stopped) {
+  const id = String(stopped.guildId);
+  const notify = await makeNotifier(client, stopped);
+  try {
+    await notify(
+      `⏹️ **Recording stopped:** “${stopped.title || 'Voice meeting'}”\n` +
+        `No one was in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`,
+    );
+  } catch (err) {
+    console.error('auto-stop announce failed', id, err);
+  }
+  await finalizeRecordingSession(client, stopped, {notify});
+  console.log('auto-stopped', id, 'empty voice channel');
+}
+
 /**
  * Stop an active recording after the empty-channel grace period.
  * Returns true when a stop was performed.
+ * Notes finalize runs in the background so the scheduler is not blocked.
  */
 export async function maybeAutoStop(client, guildId) {
   const id = String(guildId);
@@ -125,43 +185,47 @@ export async function maybeAutoStop(client, guildId) {
     // Let rejoin finish; scheduler/timer can retry while emptySince stays set.
     return false;
   }
-  if (!isRecordingChannelEmpty(client, session)) {
-    clearAutoStop(id);
+  if (!(await isRecordingChannelEmpty(client, session))) {
+    // Only clear when the session is still ours and no longer empty.
+    if (sessionStillRecording(session)) clearAutoStop(id);
     return false;
   }
   const emptySince = emptySinceByGuild.get(id);
   if (!shouldAutoStop({emptySince})) return false;
 
+  // Final guards after the async empty check — do not stop a busy/replaced session.
+  if (stopping.has(id) || !sessionStillRecording(session)) return false;
+  if (!(await isRecordingChannelEmpty(client, session))) {
+    if (sessionStillRecording(session)) clearAutoStop(id);
+    return false;
+  }
+  if (!shouldAutoStop({emptySince: emptySinceByGuild.get(id)})) return false;
+
   stopping.add(id);
   clearAutoStop(id);
+  let stopped = null;
   try {
-    const stopped = await stopRecording(id);
+    stopped = await stopRecording(id);
     if (!stopped) return false;
-
-    const notify = await makeNotifier(client, stopped);
-    try {
-      await notify(
-        `⏹️ **Recording stopped:** “${stopped.title || 'Voice meeting'}”\n` +
-          `No one was in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`,
-      );
-    } catch (err) {
-      console.error('auto-stop announce failed', id, err);
-    }
-    await finalizeRecordingSession(client, stopped, {notify});
-    console.log('auto-stopped', id, 'empty voice channel');
-    return true;
   } catch (err) {
     console.error('auto-stop failed', id, err);
     return false;
   } finally {
+    // Release before Whisper/notes so a new recording can arm autostop
+    // and the scheduler can move on to other guilds.
     stopping.delete(id);
   }
+
+  void finalizeAutoStop(client, stopped).catch((err) => {
+    console.error('auto-stop finalize failed', id, err);
+  });
+  return true;
 }
 
 /** Scheduler safety net: arm timers and stop any sessions past the grace period. */
 export async function checkAutoStops(client) {
   for (const session of listActive()) {
-    syncAutoStopForSession(client, session);
+    await syncAutoStopForSession(client, session);
     const id = String(session.guildId);
     if (shouldAutoStop({emptySince: emptySinceByGuild.get(id)})) {
       await maybeAutoStop(client, id);
