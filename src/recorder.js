@@ -11,6 +11,10 @@ export function getActive(guildId) {
   return active.get(guildId) || null;
 }
 
+export function listActive() {
+  return [...active.values()];
+}
+
 function stopSubs(session) {
   for (const sub of session.subs || []) {
     try {
@@ -38,6 +42,15 @@ function detachConnection(session) {
     conn.disconnect?.();
   } catch {}
   session.connection = null;
+}
+
+/** Leave guild voice only when no newer recording owns this community. */
+function leaveGuildIfUnowned(session) {
+  const current = active.get(session.guildId);
+  if (current && current !== session) return;
+  try {
+    session.voiceManager.leave(session.guildId);
+  } catch {}
 }
 
 function botUserId(session) {
@@ -199,6 +212,16 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     }
 
     const connection = await session.voiceManager.join(voiceChannel);
+    if (session.stopRequested || active.get(guildId) !== session) {
+      try {
+        connection.stop?.();
+      } catch {}
+      try {
+        connection.disconnect?.();
+      } catch {}
+      leaveGuildIfUnowned(session);
+      throw new Error('Recording is already stopping.');
+    }
     session.connection = connection;
     session.channelId = voiceChannel.id;
     session.client = client;
@@ -261,33 +284,45 @@ export async function startRecording({client, message, channel, notesChannelId =
 
 export async function stopRecording(guildId) {
   const session = active.get(guildId);
-  if (!session) return null;
+  // Claim synchronously so manual stop and autostop cannot both finalize.
+  if (!session || session.stopRequested) return null;
   session.stopRequested = true;
   session.dropped = false;
-
-  detachConnection(session);
-
-  const openTracks = [...session.tracks.values()];
-  await Promise.all(openTracks.map((track) => new Promise((resolve) => {
-    track.writer.end();
-    track.out.on('finish', resolve);
-    track.out.on('close', resolve);
-    setTimeout(resolve, 2000);
-  })));
-
-  session.wavPaths = openTracks.map((track) => track.wavPath);
-  session.tracks = openTracks.map((track) => ({
-    participantId: track.participantId,
-    wavPath: track.wavPath,
-    sampleRate: track.sampleRate,
-    samplesWritten: track.samplesWritten,
-    chunks: track.chunks,
-  }));
+  active.delete(guildId);
 
   try {
-    session.voiceManager.leave(guildId);
-  } catch {}
+    detachConnection(session);
 
-  active.delete(guildId);
+    const openTracks = [...session.tracks.values()];
+    try {
+      await Promise.all(openTracks.map((track) => new Promise((resolve) => {
+        try {
+          track.writer.end();
+        } catch (err) {
+          console.error('wav end failed', track.participantId, err);
+          resolve();
+          return;
+        }
+        track.out.on('finish', resolve);
+        track.out.on('close', resolve);
+        setTimeout(resolve, 2000);
+      })));
+    } catch (err) {
+      // Still hand the session to finalize so notes can run / be retried by the caller.
+      console.error('wav flush failed', guildId, err);
+    }
+
+    session.wavPaths = openTracks.map((track) => track.wavPath).filter(Boolean);
+    session.tracks = openTracks.map((track) => ({
+      participantId: track.participantId,
+      wavPath: track.wavPath,
+      sampleRate: track.sampleRate,
+      samplesWritten: track.samplesWritten,
+      chunks: track.chunks,
+    }));
+  } finally {
+    leaveGuildIfUnowned(session);
+  }
+
   return session;
 }
