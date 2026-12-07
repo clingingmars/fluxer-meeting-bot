@@ -34,28 +34,49 @@ export function clearAutoStop(guildId) {
   timers.delete(id);
 }
 
-/** Resolve which present user ids are bots (including this meeting bot). */
-async function botIdsInChannel(client, guildId, presentIds) {
-  const bots = new Set();
-  const self = botSelfId(client);
-  if (self) bots.add(self);
-
-  const guild = await client.guilds?.fetch?.(guildId).catch(() => null);
-  if (!guild?.members?.resolve) return bots;
-
-  for (const id of presentIds) {
-    if (!id || bots.has(id)) continue;
-    const member = await guild.members.resolve(String(id)).catch(() => null);
-    if (member?.user?.bot) bots.add(String(id));
-  }
-  return bots;
+function sessionStillRecording(session) {
+  if (!session?.guildId) return false;
+  if (session.stopRequested || session.rejoining) return false;
+  return getActive(session.guildId) === session;
 }
 
+/**
+ * Resolve bot vs human for present users, re-snapshotting presence after awaits
+ * so a join/leave during member lookups cannot arm or stop from a stale view.
+ */
 async function isRecordingChannelEmpty(client, session) {
   if (!session?.guildId || !session.channelId) return false;
-  const present = usersInChannel(session.guildId, session.channelId).map(String).filter(Boolean);
-  const bots = await botIdsInChannel(client, session.guildId, present);
-  return !humansPresent(present, bots);
+
+  /** @type {Map<string, boolean>} */
+  const classified = new Map();
+  const self = botSelfId(client);
+  if (self) classified.set(self, true);
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!sessionStillRecording(session)) return false;
+
+    const present = usersInChannel(session.guildId, session.channelId).map(String).filter(Boolean);
+    const unknown = present.filter((id) => !classified.has(id));
+    if (unknown.length) {
+      const guild = await client.guilds?.fetch?.(session.guildId).catch(() => null);
+      for (const id of unknown) {
+        if (!guild?.members?.resolve) {
+          // Can't classify — treat as human so we do not false-stop.
+          classified.set(id, false);
+          continue;
+        }
+        const member = await guild.members.resolve(String(id)).catch(() => null);
+        classified.set(id, Boolean(member?.user?.bot));
+      }
+      continue; // presence may have changed while we awaited
+    }
+
+    const bots = [...classified.entries()].filter(([, isBot]) => isBot).map(([id]) => id);
+    return !humansPresent(present, bots);
+  }
+
+  // Presence kept changing while classifying — skip this tick; scheduler retries.
+  return false;
 }
 
 function armAutoStop(client, guildId) {
@@ -77,7 +98,10 @@ export async function syncAutoStopForSession(client, session) {
   if (!session?.guildId) return;
   const id = String(session.guildId);
   if (stopping.has(id) || session.stopRequested) return;
-  if (await isRecordingChannelEmpty(client, session)) armAutoStop(client, id);
+  const empty = await isRecordingChannelEmpty(client, session);
+  // Re-check after awaits: manual stop, rejoin, or a newer session may have won.
+  if (stopping.has(id) || !sessionStillRecording(session)) return;
+  if (empty) armAutoStop(client, id);
   else clearAutoStop(id);
 }
 
@@ -162,11 +186,20 @@ export async function maybeAutoStop(client, guildId) {
     return false;
   }
   if (!(await isRecordingChannelEmpty(client, session))) {
-    clearAutoStop(id);
+    // Only clear when the session is still ours and no longer empty.
+    if (sessionStillRecording(session)) clearAutoStop(id);
     return false;
   }
   const emptySince = emptySinceByGuild.get(id);
   if (!shouldAutoStop({emptySince})) return false;
+
+  // Final guards after the async empty check — do not stop a busy/replaced session.
+  if (stopping.has(id) || !sessionStillRecording(session)) return false;
+  if (!(await isRecordingChannelEmpty(client, session))) {
+    if (sessionStillRecording(session)) clearAutoStop(id);
+    return false;
+  }
+  if (!shouldAutoStop({emptySince: emptySinceByGuild.get(id)})) return false;
 
   stopping.add(id);
   clearAutoStop(id);
