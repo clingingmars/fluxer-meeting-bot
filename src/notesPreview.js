@@ -3,6 +3,15 @@
  * Key points / decisions / etc. stay in the Word attachment only.
  */
 
+import {formatNotesDate} from './time.js';
+
+/** Forum post title: meeting name plus month, day, and year. */
+export function notesForumPostName(title, startedAt = Date.now()) {
+  const base = String(title || 'Meeting notes').trim() || 'Meeting notes';
+  const date = formatNotesDate(startedAt);
+  return `${base} — ${date}`.slice(0, 100);
+}
+
 /**
  * @param {string|null|undefined} markdown
  * @returns {string} summary body only (no heading, no later sections)
