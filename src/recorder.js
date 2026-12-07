@@ -203,6 +203,18 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     }
 
     const connection = await session.voiceManager.join(voiceChannel);
+    if (session.stopRequested || !active.has(guildId)) {
+      try {
+        connection.stop?.();
+      } catch {}
+      try {
+        connection.disconnect?.();
+      } catch {}
+      try {
+        session.voiceManager.leave(guildId);
+      } catch {}
+      throw new Error('Recording is already stopping.');
+    }
     session.connection = connection;
     session.channelId = voiceChannel.id;
     session.client = client;
@@ -265,9 +277,11 @@ export async function startRecording({client, message, channel, notesChannelId =
 
 export async function stopRecording(guildId) {
   const session = active.get(guildId);
-  if (!session) return null;
+  // Claim synchronously so manual stop and autostop cannot both finalize.
+  if (!session || session.stopRequested) return null;
   session.stopRequested = true;
   session.dropped = false;
+  active.delete(guildId);
 
   detachConnection(session);
 
@@ -292,6 +306,5 @@ export async function stopRecording(guildId) {
     session.voiceManager.leave(guildId);
   } catch {}
 
-  active.delete(guildId);
   return session;
 }

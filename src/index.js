@@ -787,7 +787,7 @@ client.on(Events.MessageCreate, async (message) => {
       clearAutoStop(message.guildId);
       const session = await stopRecording(message.guildId);
       if (!session) {
-        await message.reply('No active recording here.');
+        await message.reply('Recording is already stopping.');
         return;
       }
       await message.reply('Processing audio (transcribe → summarize)…');

@@ -4,8 +4,7 @@ import {getActive, listActive, stopRecording} from './recorder.js';
 import {usersInChannel} from './voicePresence.js';
 import {AUTO_STOP_EMPTY_MS, humansPresent, shouldAutoStop} from './autostopRules.js';
 import {finalizeRecordingSession} from './finishRecording.js';
-import {getMeeting, updateMeeting} from './store.js';
-import {postToAnnounceChannel} from './channelPost.js';
+import {getMeeting} from './store.js';
 import {NO_PING_MENTIONS} from './mentions.js';
 
 export {AUTO_STOP_EMPTY_MS, humansPresent, shouldAutoStop} from './autostopRules.js';
@@ -59,7 +58,7 @@ function armAutoStop(client, guildId) {
 export function syncAutoStopForSession(client, session) {
   if (!session?.guildId) return;
   const id = String(session.guildId);
-  if (stopping.has(id)) return;
+  if (stopping.has(id) || session.stopRequested) return;
   if (isRecordingChannelEmpty(client, session)) armAutoStop(client, id);
   else clearAutoStop(id);
 }
@@ -82,31 +81,27 @@ async function notifyChannel(client, channelId, content) {
   return true;
 }
 
+/**
+ * Prefer the existing meeting thread or notes/text channel.
+ * Never create a new forum post for stop status (that would steal announceThreadId).
+ */
 async function makeNotifier(client, session) {
-  const meeting = session.meetingId ? getMeeting(session.meetingId) : null;
-  const fallbackIds = [
-    meeting?.announceChannelId,
-    session.notesChannelId,
-    session.textChannelId,
-    meeting?.notesChannelId,
-    meeting?.channelId,
-  ].filter(Boolean);
-
   return async (content) => {
-    if (meeting) {
-      const result = await postToAnnounceChannel(client, meeting, {
-        content,
-        allowedMentions: NO_PING_MENTIONS,
-        postName: `Stopped: ${session.title || 'Meeting'}`,
-        pin: false,
-      });
-      if (result.ok) {
-        if (result.threadId && result.threadId !== meeting.announceThreadId) {
-          updateMeeting(meeting.id, {announceThreadId: result.threadId});
-        }
+    const meeting = session.meetingId ? getMeeting(session.meetingId) : null;
+    if (meeting?.announceThreadId) {
+      const thread = await client.channels.fetch(meeting.announceThreadId).catch(() => null);
+      if (thread?.send) {
+        await thread.send({content, allowedMentions: NO_PING_MENTIONS});
         return;
       }
     }
+    const fallbackIds = [
+      session.notesChannelId,
+      session.textChannelId,
+      meeting?.announceChannelId,
+      meeting?.notesChannelId,
+      meeting?.channelId,
+    ].filter(Boolean);
     for (const channelId of fallbackIds) {
       if (await notifyChannel(client, channelId, content)) return;
     }
@@ -126,6 +121,10 @@ export async function maybeAutoStop(client, guildId) {
     clearAutoStop(id);
     return false;
   }
+  if (session.rejoining) {
+    // Let rejoin finish; scheduler/timer can retry while emptySince stays set.
+    return false;
+  }
   if (!isRecordingChannelEmpty(client, session)) {
     clearAutoStop(id);
     return false;
@@ -140,10 +139,14 @@ export async function maybeAutoStop(client, guildId) {
     if (!stopped) return false;
 
     const notify = await makeNotifier(client, stopped);
-    await notify(
-      `⏹️ **Recording stopped:** “${stopped.title || 'Voice meeting'}”\n` +
-        `No one was in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`,
-    );
+    try {
+      await notify(
+        `⏹️ **Recording stopped:** “${stopped.title || 'Voice meeting'}”\n` +
+          `No one was in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`,
+      );
+    } catch (err) {
+      console.error('auto-stop announce failed', id, err);
+    }
     await finalizeRecordingSession(client, stopped, {notify});
     console.log('auto-stopped', id, 'empty voice channel');
     return true;
