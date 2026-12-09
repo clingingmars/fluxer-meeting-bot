@@ -9,3 +9,12 @@ data/meetings.json
 data/templates.json
 data/recording-*.wav
 .DS_Store
+
+# Production secrets and runtime artifacts (never commit)
+secrets/
+axforge-api-key.txt
+*.bak-*
+*.bak
+compose.rollbacktest-current
+src.bak-*
+*.log
