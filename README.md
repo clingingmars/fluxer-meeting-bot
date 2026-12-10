@@ -80,6 +80,19 @@ Alias: `!meet …`
 - LLM summaries are **optional** and only sent if you configure an API key. Prefer providers that match your retention policy.
 - Do not commit `.env`, tokens, or `data/meetings.json`.
 
+## Deploy
+
+Use Docker Compose on the host. **Never rebuild or restart while a meeting is recording** — recreating the container drops the bot from voice and clears its in-memory state.
+
+```bash
+git pull
+./scripts/check-safe-to-deploy.sh
+docker compose up -d --build
+docker compose logs -f meeting-bot
+```
+
+The guard exits non-zero while any meeting has `status: "recording"`; wait for `!meeting stop`, then deploy. On an existing host, `docker compose up -d --build meeting-bot` rebuilds just the bot. The compose file reads the token from `secrets/fluxer_bot_token`, so create that file (mode `600`) if it is missing.
+
 ## License
 
 MIT
