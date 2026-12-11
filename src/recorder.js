@@ -194,8 +194,10 @@ function wireAudio(session, connection) {
 function attachMigrateHandler(session) {
   if (session._migrateHandler) return;
   const handler = (oldConnection, newConnection) => {
-    if (session.stopRequested) return;
-    if (session.connection !== oldConnection && session.connection != null) return;
+    if (session.stopRequested || session.rejoining) return;
+    // Only follow a migrate of *this* session's connection. A null connection
+    // during rejoin/leave must not match another guild's migrate event.
+    if (!session.connection || session.connection !== oldConnection) return;
     if (active.get(session.guildId) !== session) return;
     console.log('voice connection migrated', session.guildId, session.channelId);
     session.connection = newConnection;
