@@ -297,11 +297,8 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
 
   session.rejoining = true;
   try {
-    detachConnection(session);
-    try {
-      session.voiceManager.leave(guildId);
-    } catch {}
-
+    // Resolve/validate the target before leaving voice so a bad channel id
+    // cannot tear down a healthy recording with nothing to reconnect to.
     let voiceChannel = channel;
     if (!voiceChannel) {
       voiceChannel = await client.channels.fetch(session.channelId).catch(() => null);
@@ -312,6 +309,11 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     if (!isGuildVoiceOrStageChannel(voiceChannel, guildId)) {
       throw new Error('Voice/stage channel must be in this community.');
     }
+
+    detachConnection(session);
+    try {
+      session.voiceManager.leave(guildId);
+    } catch {}
 
     const previousOwnedStageId = session.ownedStageChannelId
       ? String(session.ownedStageChannelId)
@@ -337,15 +339,13 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     session.connection = connection;
     session.channelId = voiceChannel.id;
     session.isStage = isStageChannel(voiceChannel);
-    // Only end a stage we opened on the channel we are still recording in.
-    if (createdStage) {
-      session.ownedStageChannelId = String(voiceChannel.id);
-    } else if (previousOwnedStageId && previousOwnedStageId !== String(voiceChannel.id)) {
-      // Abandoned a stage we opened — end that one, do not claim the new channel.
+    // End a previously owned stage when we move away from it (whether or not
+    // this rejoin also created a new stage on the destination channel).
+    if (previousOwnedStageId && previousOwnedStageId !== String(voiceChannel.id)) {
       const abandoned = await client.channels.fetch(previousOwnedStageId).catch(() => null);
       await endStageInstance(abandoned, 'Meeting moved to another channel');
-      session.ownedStageChannelId = null;
     }
+    session.ownedStageChannelId = createdStage ? String(voiceChannel.id) : null;
     session.client = client;
     session.dropped = false;
     session.dropReason = null;
