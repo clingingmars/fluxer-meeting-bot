@@ -3,7 +3,7 @@ import {Writer} from 'wav';
 import {getVoiceManager, LiveKitRtcConnection, parseParticipantUserId} from '@fluxerjs/voice';
 import {speakerWavPath} from './store.js';
 import {noteChunk} from './speakers.js';
-import {ensureLiveStage, isStageChannel} from './voiceChannels.js';
+import {ensureLiveStage, isGuildVoiceOrStageChannel, isStageChannel} from './voiceChannels.js';
 
 /** @type {Map<string, any>} */
 const active = new Map();
@@ -309,7 +309,13 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     if (!voiceChannel) {
       throw new Error(`Could not find voice channel <#${session.channelId}>.`);
     }
+    if (!isGuildVoiceOrStageChannel(voiceChannel, guildId)) {
+      throw new Error('Voice/stage channel must be in this community.');
+    }
 
+    const previousOwnedStageId = session.ownedStageChannelId
+      ? String(session.ownedStageChannelId)
+      : null;
     const {connection, createdStage} = await joinRecordingChannel(
       session.voiceManager,
       voiceChannel,
@@ -331,8 +337,15 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     session.connection = connection;
     session.channelId = voiceChannel.id;
     session.isStage = isStageChannel(voiceChannel);
-    // Keep ownership if we opened the stage on start or on this rejoin.
-    if (createdStage) session.createdStageInstance = true;
+    // Only end a stage we opened on the channel we are still recording in.
+    if (createdStage) {
+      session.ownedStageChannelId = String(voiceChannel.id);
+    } else if (previousOwnedStageId && previousOwnedStageId !== String(voiceChannel.id)) {
+      // Abandoned a stage we opened — end that one, do not claim the new channel.
+      const abandoned = await client.channels.fetch(previousOwnedStageId).catch(() => null);
+      await endStageInstance(abandoned, 'Meeting moved to another channel');
+      session.ownedStageChannelId = null;
+    }
     session.client = client;
     session.dropped = false;
     session.dropReason = null;
@@ -357,6 +370,10 @@ export async function startRecording({client, message, channel, notesChannelId =
     throw new Error('A meeting is already being recorded in this community. Use `!meeting stop` first, or `!meeting rejoin` if the bot left the VC.');
   }
 
+  if (!isGuildVoiceOrStageChannel(channel, guildId)) {
+    throw new Error('Voice/stage channel must be in this community.');
+  }
+
   const voiceManager = getVoiceManager(client);
   const meetingTitle = title || 'Voice meeting';
   const {connection, createdStage} = await joinRecordingChannel(voiceManager, channel, meetingTitle);
@@ -367,7 +384,7 @@ export async function startRecording({client, message, channel, notesChannelId =
     guildId,
     channelId: channel.id,
     isStage: isStageChannel(channel),
-    createdStageInstance: createdStage,
+    ownedStageChannelId: createdStage ? String(channel.id) : null,
     textChannelId: message.channelId,
     notesChannelId: notesChannelId || message.channelId,
     title: meetingTitle,
@@ -436,8 +453,11 @@ export async function stopRecording(guildId) {
       chunks: track.chunks,
     }));
   } finally {
-    // If we opened the stage for this recording, end it so the channel does not linger live.
-    if (session.createdStageInstance && session.isStage) {
+    // End only the stage we opened, and only if we are still on that channel.
+    if (
+      session.ownedStageChannelId &&
+      String(session.ownedStageChannelId) === String(session.channelId)
+    ) {
       const channel = await session.client.channels.fetch(session.channelId).catch(() => null);
       await endStageInstance(channel, 'Meeting recording ended');
     }

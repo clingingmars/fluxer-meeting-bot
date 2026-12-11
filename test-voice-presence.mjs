@@ -5,7 +5,12 @@ import {
   isSpeakingPresence,
   replaceStageChannelVoiceStates,
 } from './src/voicePresence.js';
-import {isStageChannel, isVoiceOrStageChannel, stageTopicFromTitle} from './src/voiceChannels.js';
+import {
+  isStageChannel,
+  isVoiceOrStageChannel,
+  isGuildVoiceOrStageChannel,
+  stageTopicFromTitle,
+} from './src/voiceChannels.js';
 
 if (stageTopicFromTitle('x'.repeat(200)).length !== 120) {
   throw new Error('stage topic should trim to 120 chars');
@@ -21,6 +26,15 @@ if (isStageChannel({type: 2}) || !isStageChannel({type: 13})) {
 }
 if (!isVoiceOrStageChannel({isVoiceBased: () => true}) || isStageChannel({isStage: () => false, type: 2})) {
   throw new Error('isVoiceBased / isStage helpers should be honored');
+}
+if (!isGuildVoiceOrStageChannel({type: 13, guildId: 'g1'}, 'g1')) {
+  throw new Error('same-guild stage should be accepted');
+}
+if (isGuildVoiceOrStageChannel({type: 13, guildId: 'g2'}, 'g1')) {
+  throw new Error('cross-guild stage snowflake must be rejected');
+}
+if (isGuildVoiceOrStageChannel({type: 0, guildId: 'g1'}, 'g1')) {
+  throw new Error('text channel must not count as voice/stage');
 }
 
 noteVoiceState('g1', 'alice', 'vc1');

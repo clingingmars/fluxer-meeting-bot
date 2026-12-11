@@ -19,6 +19,18 @@ export function isVoiceOrStageChannel(channel) {
   );
 }
 
+/** True when the channel belongs to this community (blocks cross-guild snowflakes). */
+export function channelBelongsToGuild(channel, guildId) {
+  if (!channel || guildId == null) return false;
+  const channelGuild = channel.guildId ?? channel.guild_id ?? channel.guild?.id;
+  return channelGuild != null && String(channelGuild) === String(guildId);
+}
+
+/** Voice/stage channel that is usable for a meeting in this guild. */
+export function isGuildVoiceOrStageChannel(channel, guildId) {
+  return isVoiceOrStageChannel(channel) && channelBelongsToGuild(channel, guildId);
+}
+
 /** Stage topics are 1–120 characters after trim. */
 export function stageTopicFromTitle(title, fallback = 'Meeting') {
   const text = String(title || fallback).trim() || fallback;
