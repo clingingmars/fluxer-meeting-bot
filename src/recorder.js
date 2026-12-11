@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import {Writer} from 'wav';
-import {getVoiceManager, LiveKitRtcConnection} from '@fluxerjs/voice';
+import {getVoiceManager, LiveKitRtcConnection, parseParticipantUserId} from '@fluxerjs/voice';
 import {speakerWavPath} from './store.js';
 import {noteChunk} from './speakers.js';
+import {ensureLiveStage, isStageChannel} from './voiceChannels.js';
 
 /** @type {Map<string, any>} */
 const active = new Map();
@@ -57,6 +58,13 @@ function botUserId(session) {
   return session.client?.user?.id ? String(session.client.user.id) : null;
 }
 
+/** Normalize LiveKit identities (`user_…`, `m:…`) to Fluxer user ids when possible. */
+function accountIdFromParticipant(participantId) {
+  const raw = String(participantId || '');
+  if (!raw) return '';
+  return parseParticipantUserId(raw) || raw;
+}
+
 function ensureTrack(session, participantId, sampleRate) {
   const id = String(participantId);
   let track = session.tracks.get(id);
@@ -81,11 +89,13 @@ function ensureTrack(session, participantId, sampleRate) {
 }
 
 function subscribeSpeaker(session, connection, participantId) {
-  const id = String(participantId || '');
+  const identity = String(participantId || '');
+  const id = accountIdFromParticipant(identity);
   if (!id || id === botUserId(session)) return;
   if (session.subscribed.has(id)) return;
   try {
-    connection.subscribeParticipantAudio(id, {autoResubscribe: true});
+    // Prefer the raw identity LiveKit knows; fall back to account id.
+    connection.subscribeParticipantAudio(identity || id, {autoResubscribe: true});
     session.knownSpeakers.add(id);
     session.subscribed.add(id);
   } catch (err) {
@@ -96,7 +106,7 @@ function subscribeSpeaker(session, connection, participantId) {
 function subscribeKnownSpeakers(session, connection) {
   const ids = new Set(session.knownSpeakers);
   const present = session.voiceManager.listParticipantsInChannel(session.guildId, session.channelId) || [];
-  for (const id of present) ids.add(String(id));
+  for (const id of present) ids.add(accountIdFromParticipant(id) || String(id));
   for (const id of ids) subscribeSpeaker(session, connection, id);
 }
 
@@ -122,16 +132,16 @@ function wireAudio(session, connection) {
   session.subscribed.clear();
 
   connection.on('speakerStart', ({participantId}) => {
-    const id = String(participantId || '');
+    const id = accountIdFromParticipant(participantId);
     if (!id || id === botUserId(session)) return;
     session.knownSpeakers.add(id);
     session.participants.set(id, (session.participants.get(id) || 0) + 1);
-    subscribeSpeaker(session, connection, id);
+    subscribeSpeaker(session, connection, participantId);
   });
 
   connection.on('audioFrame', (frame) => {
     if (session.stopRequested) return;
-    const participantId = String(frame.participantId || '');
+    const participantId = accountIdFromParticipant(frame.participantId);
     if (!participantId || participantId === botUserId(session)) return;
     const samples = monoSamples(frame);
     if (!samples?.length) return;
@@ -181,8 +191,54 @@ function wireAudio(session, connection) {
   });
 }
 
+function attachMigrateHandler(session) {
+  if (session._migrateHandler) return;
+  const handler = (oldConnection, newConnection) => {
+    if (session.stopRequested) return;
+    if (session.connection !== oldConnection && session.connection != null) return;
+    if (active.get(session.guildId) !== session) return;
+    console.log('voice connection migrated', session.guildId, session.channelId);
+    session.connection = newConnection;
+    session.dropped = false;
+    session.dropReason = null;
+    wireAudio(session, newConnection);
+  };
+  session._migrateHandler = handler;
+  session.voiceManager.on('connectionMigrate', handler);
+}
+
+function detachMigrateHandler(session) {
+  if (!session?._migrateHandler || !session.voiceManager) return;
+  try {
+    session.voiceManager.off('connectionMigrate', session._migrateHandler);
+  } catch {}
+  session._migrateHandler = null;
+}
+
+async function joinRecordingChannel(voiceManager, channel, title) {
+  if (!isStageChannel(channel)) {
+    return {connection: await voiceManager.join(channel), createdStage: false};
+  }
+
+  let createdStage = false;
+  try {
+    createdStage = await ensureLiveStage(channel, title);
+  } catch (err) {
+    console.warn('ensure live stage failed', channel.id, err?.message || err);
+  }
+
+  try {
+    const connection = await voiceManager.join(channel, {speaker: true});
+    return {connection, createdStage};
+  } catch (err) {
+    console.warn('stage speaker join failed; joining as audience', channel.id, err?.message || err);
+    const connection = await voiceManager.join(channel, {speaker: false});
+    return {connection, createdStage};
+  }
+}
+
 /**
- * Re-attach to the VC for an in-progress recording without closing the WAV.
+ * Re-attach to the VC/stage for an in-progress recording without closing the WAV.
  */
 export async function rejoinRecording(client, {guildId, channel = null} = {}) {
   const session = active.get(guildId);
@@ -211,7 +267,7 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
       throw new Error(`Could not find voice channel <#${session.channelId}>.`);
     }
 
-    const connection = await session.voiceManager.join(voiceChannel);
+    const {connection} = await joinRecordingChannel(session.voiceManager, voiceChannel, session.title);
     if (session.stopRequested || active.get(guildId) !== session) {
       try {
         connection.stop?.();
@@ -224,11 +280,13 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
     }
     session.connection = connection;
     session.channelId = voiceChannel.id;
+    session.isStage = isStageChannel(voiceChannel);
     session.client = client;
     session.dropped = false;
     session.dropReason = null;
     session.rejoinedAt = Date.now();
     session.autoRejoinAttempted = false;
+    attachMigrateHandler(session);
     wireAudio(session, connection);
     return session;
   } finally {
@@ -248,16 +306,19 @@ export async function startRecording({client, message, channel, notesChannelId =
   }
 
   const voiceManager = getVoiceManager(client);
-  const connection = await voiceManager.join(channel);
+  const meetingTitle = title || 'Voice meeting';
+  const {connection, createdStage} = await joinRecordingChannel(voiceManager, channel, meetingTitle);
   const sessionId = `${guildId}-${Date.now()}`;
 
   const session = {
     sessionId,
     guildId,
     channelId: channel.id,
+    isStage: isStageChannel(channel),
+    createdStageInstance: createdStage,
     textChannelId: message.channelId,
     notesChannelId: notesChannelId || message.channelId,
-    title: title || 'Voice meeting',
+    title: meetingTitle,
     meetingId: meetingId || null,
     startedBy: message.author.id,
     startedAt: Date.now(),
@@ -277,6 +338,7 @@ export async function startRecording({client, message, channel, notesChannelId =
     wavPaths: [],
   };
 
+  attachMigrateHandler(session);
   wireAudio(session, connection);
   active.set(guildId, session);
   return session;
@@ -289,6 +351,7 @@ export async function stopRecording(guildId) {
   session.stopRequested = true;
   session.dropped = false;
   active.delete(guildId);
+  detachMigrateHandler(session);
 
   try {
     detachConnection(session);
@@ -321,6 +384,18 @@ export async function stopRecording(guildId) {
       chunks: track.chunks,
     }));
   } finally {
+    // If we opened the stage for this recording, end it so the channel does not linger live.
+    if (session.createdStageInstance && session.isStage) {
+      try {
+        const channel = await session.client.channels.fetch(session.channelId).catch(() => null);
+        const instance = channel?.stageInstance || (await channel?.fetchStageInstance?.().catch(() => null));
+        if (instance?.delete) {
+          await instance.delete({disconnectAll: false, reason: 'Meeting recording ended'});
+        }
+      } catch (err) {
+        console.warn('end stage after recording failed', session.channelId, err?.message || err);
+      }
+    }
     leaveGuildIfUnowned(session);
   }
 

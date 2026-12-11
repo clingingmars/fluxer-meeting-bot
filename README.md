@@ -4,9 +4,10 @@ Self-hosted [Fluxer](https://fluxer.app) bot that records voice meetings, posts 
 
 ## Features
 
-- `!meeting start` / `!meeting stop` — record a VC, transcribe with Whisper, optional LLM summary
-- Autostops recording after **5 minutes** with no one left in the voice channel
-- `!meeting rejoin` — re-attach to VC if the bot drops mid-meeting (also auto-retries once)
+- `!meeting start` / `!meeting stop` — record a voice or **stage** channel, transcribe with Whisper, optional LLM summary
+- Stage-aware: starts a live stage when needed, joins as a speaker when permitted, records speakers (not audience)
+- Autostops recording after **5 minutes** with no human speakers left (audience-only does not keep a stage recording alive)
+- `!meeting rejoin` — re-attach to VC/stage if the bot drops mid-meeting (also auto-retries once)
 - Skips Whisper on empty recordings so notes still deliver; suppresses schedule alerts after `start`
 - `!meeting schedule <when> | title:… | voice:#…` — announce + timed alerts
 - Configurable notes / reminders channels (including forums), role pings, alert offsets
@@ -18,7 +19,8 @@ Self-hosted [Fluxer](https://fluxer.app) bot that records voice meetings, posts 
 
 - Node.js **22.13+** (or Docker)
 - A Fluxer application + bot token on **your** instance
-- Bot invited to the community with permission to join voice, send messages, manage threads/pins as needed
+- Bot invited to the community with permission to join voice/stages, send messages, manage threads/pins as needed
+- For stages: `MUTE_MEMBERS` or stage moderator (`MODERATE_STAGE` / manage+mute+move) so the bot can become a speaker and start a stage when recording
 
 ## Quick start (Docker)
 
