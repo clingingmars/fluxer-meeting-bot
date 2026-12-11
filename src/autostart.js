@@ -5,7 +5,7 @@ import {getMeeting, listMeetings, updateMeeting} from './store.js';
 import {postToAnnounceChannel} from './channelPost.js';
 import {NO_PING_MENTIONS} from './mentions.js';
 import {usersInChannel} from './voicePresence.js';
-import {isVoiceOrStageChannel} from './voiceChannels.js';
+import {isGuildVoiceOrStageChannel} from './voiceChannels.js';
 import {inAutoStartWindow, userTriggersAutoStart} from './autostartRules.js';
 import {syncAutoStopForSession} from './autostop.js';
 
@@ -82,8 +82,8 @@ export async function maybeAutoStart(client, meeting, preferredUserId = null) {
       console.error('auto-start voice channel missing', fresh.id, fresh.voiceChannelId);
       return false;
     }
-    if (!isVoiceOrStageChannel(channel)) {
-      console.error('auto-start channel is not voice/stage', fresh.id, fresh.voiceChannelId);
+    if (!isGuildVoiceOrStageChannel(channel, fresh.guildId)) {
+      console.error('auto-start channel is not voice/stage in guild', fresh.id, fresh.voiceChannelId);
       return false;
     }
     const session = await startRecording({
