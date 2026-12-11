@@ -104,6 +104,7 @@ function extractChannelId(args) {
 }
 
 const client = await Client.fromDiscovery(INSTANCE);
+client.on('error', (err) => console.error('client error', err?.message || err));
 
 function applyVoiceState(data) {
   const guildId = data.guild_id || data.guildId;
