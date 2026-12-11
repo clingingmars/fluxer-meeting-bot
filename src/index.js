@@ -13,7 +13,7 @@ import {
   replaceStageChannelVoiceStates,
   voiceChannelFor,
 } from './voicePresence.js';
-import {isVoiceOrStageChannel} from './voiceChannels.js';
+import {isGuildVoiceOrStageChannel} from './voiceChannels.js';
 import {maybeAutoStartFromVoice} from './autostart.js';
 import {clearAutoStop, onVoicePresenceChange, syncAutoStopForSession} from './autostop.js';
 import {finalizeRecordingSession} from './finishRecording.js';
@@ -84,18 +84,18 @@ function newId() {
 async function findUserVoiceChannel(client, guildId, userId, explicitChannelId = null) {
   if (explicitChannelId) {
     const ch = await client.channels.fetch(explicitChannelId).catch(() => null);
-    if (isVoiceOrStageChannel(ch)) return ch;
+    if (isGuildVoiceOrStageChannel(ch, guildId)) return ch;
   }
   const tracked = voiceChannelFor(guildId, userId);
   if (tracked) {
     const ch = await client.channels.fetch(tracked).catch(() => null);
-    if (isVoiceOrStageChannel(ch)) return ch;
+    if (isGuildVoiceOrStageChannel(ch, guildId)) return ch;
   }
   const guild = await client.guilds.fetch(guildId).catch(() => null);
   if (!guild) return null;
   const channels = guild.channels?.cache ? [...guild.channels.cache.values()] : [];
   for (const ch of channels) {
-    if (!isVoiceOrStageChannel(ch)) continue;
+    if (!isGuildVoiceOrStageChannel(ch, guildId)) continue;
     const members = ch.members;
     if (members?.has?.(userId) || members?.cache?.has?.(userId)) return ch;
   }
@@ -420,8 +420,8 @@ client.on(Events.MessageCreate, async (message) => {
           return;
         }
         const voiceCh = await client.channels.fetch(voiceId).catch(() => null);
-        if (!isVoiceOrStageChannel(voiceCh)) {
-          await message.reply('`voice:` must be a voice or **stage** channel.');
+        if (!isGuildVoiceOrStageChannel(voiceCh, message.guildId)) {
+          await message.reply('`voice:` must be a voice or **stage** channel in this community.');
           return;
         }
         patch.voiceChannelId = voiceId;
@@ -616,8 +616,8 @@ client.on(Events.MessageCreate, async (message) => {
       }
       {
         const voiceCh = await client.channels.fetch(opts.voiceChannelId).catch(() => null);
-        if (!isVoiceOrStageChannel(voiceCh)) {
-          await message.reply('`voice:` must be a voice or **stage** channel.');
+        if (!isGuildVoiceOrStageChannel(voiceCh, message.guildId)) {
+          await message.reply('`voice:` must be a voice or **stage** channel in this community.');
           return;
         }
       }
