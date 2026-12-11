@@ -10,13 +10,14 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node test-time.mjs && node test-autostart.mjs && node test-autostop.mjs && node test-notes-preview.mjs && node test-notes-forum-title.mjs && node test-speakers.mjs",
+    "test": "node test-time.mjs && node test-autostart.mjs && node test-autostop.mjs && node test-voice-presence.mjs && node test-notes-preview.mjs && node test-notes-forum-title.mjs && node test-speakers.mjs",
     "test:time": "node test-time.mjs"
   },
   "dependencies": {
     "@fluxerjs/core": "^3.4.0",
+    "@fluxerjs/types": "^3.5.0",
     "@fluxerjs/voice": "^3.4.0",
-    "wav": "^1.0.2",
-    "docx": "^9.5.1"
+    "docx": "^9.5.1",
+    "wav": "^1.0.2"
   }
 }

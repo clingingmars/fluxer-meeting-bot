@@ -1,4 +1,4 @@
-import {Client, Events, parsePrefixCommand, ChannelType} from '@fluxerjs/core';
+import {Client, Events, parsePrefixCommand} from '@fluxerjs/core';
 import {randomBytes} from 'node:crypto';
 import {startRecording, stopRecording, rejoinRecording, getActive} from './recorder.js';
 import {addMeeting, getMeeting, listMeetings, removeMeeting, updateMeeting} from './store.js';
@@ -7,7 +7,13 @@ import {startScheduler, announceScheduled} from './scheduler.js';
 import {parseScheduleOptions, parseStartOptions, parseRemindOffsets, resolvePingRoles, resolveChannelRef, formatMeetingOptions, formatPingLabelsSafe, NO_PING_MENTIONS} from './mentions.js';
 import {canManageMeeting, canStopRecording} from './permissions.js';
 import {applyTemplate, listTemplates, resolveTemplateKey, formatTemplateSummary, getTemplate} from './templates.js';
-import {noteVoiceState, replaceGuildVoiceStates, voiceChannelFor} from './voicePresence.js';
+import {
+  noteVoiceState,
+  replaceGuildVoiceStates,
+  replaceStageChannelVoiceStates,
+  voiceChannelFor,
+} from './voicePresence.js';
+import {isVoiceOrStageChannel} from './voiceChannels.js';
 import {maybeAutoStartFromVoice} from './autostart.js';
 import {clearAutoStop, onVoicePresenceChange, syncAutoStopForSession} from './autostop.js';
 import {finalizeRecordingSession} from './finishRecording.js';
@@ -27,21 +33,22 @@ if (!TOKEN) {
 }
 
 const HELP = `**Fluxer Meeting Bot**
-Records voice meetings, saves **Word (.docx)** notes, and schedules reminders.
+Records voice meetings (and **stage** channels), saves **Word (.docx)** notes, and schedules reminders.
 
 **Record a meeting**
-1. Join a voice channel.
-2. Run \`${PREFIX}${CMD} start\` (optional: \`voice:#VC\` \`notes:#channel-or-forum\` \`title:Name\`).
-3. Talk as usual.
+1. Join a voice or stage channel.
+2. Run \`${PREFIX}${CMD} start\` (optional: \`voice:#channel\` \`notes:#channel-or-forum\` \`title:Name\`).
+3. Talk as usual (on a stage, speak as a **speaker** — audience audio is not recorded).
 4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc. The transcript and summary name each speaker by their Fluxer account.
-Recording also stops on its own after **5 minutes** with no one left in the voice channel (the bot alone does not count).
-If the bot leaves the VC mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
-A scheduled meeting starts on its own when its creator, or someone with a role that meeting pings, is in its voice channel. That begins up to **30 minutes** before the start time. \`!meeting stop\` still ends it.
+On a stage, the bot joins as a speaker when it can (\`MUTE_MEMBERS\` / stage moderator). If the stage is not live yet, it starts one using the meeting title.
+Recording also stops on its own after **5 minutes** with no human speakers left (audience-only on a stage does not keep it going; the bot alone does not count).
+If the bot leaves mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
+A scheduled meeting starts on its own when its creator, or someone with a role that meeting pings, is in its voice/stage channel. That begins up to **30 minutes** before the start time. \`!meeting stop\` still ends it.
 
 **Schedule a meeting**
-\`${PREFIX}${CMD} schedule <when> | title:Name | voice:#VC [| reminders:#text] [| notes:#notes] [| ping:Staff]\`
+\`${PREFIX}${CMD} schedule <when> | title:Name | voice:#channel [| reminders:#text] [| notes:#notes] [| ping:Staff]\`
 
-**Required:** time, \`title:Name\`, and \`voice:#VC\`
+**Required:** time, \`title:Name\`, and \`voice:#channel\` (voice or stage)
 
 Optional (any order):
 • \`reminders:#text\` — schedule announcement + reminders channel (default: here)
@@ -63,7 +70,7 @@ Default alerts: **7d**, **24h**, **12h**, **60m**, **15m**, and **at start** (sk
 • Or \`template:general\` mixed with other options
 
 **Edit a meeting** (only include fields you want to change)
-\`${PREFIX}${CMD} edit <id> | title:Name | voice:#VC | notes:#notes | reminders:#text | ping:Staff | when:tomorrow 3pm\`
+\`${PREFIX}${CMD} edit <id> | title:Name | voice:#channel | notes:#notes | reminders:#text | ping:Staff | when:tomorrow 3pm\`
 Edit/cancel: meeting creator or a **manager role** (see \`MANAGER_ROLE_NAMES\`). Stop: who started recording, meeting creator, or a manager role.
 
 **Other**
@@ -77,18 +84,18 @@ function newId() {
 async function findUserVoiceChannel(client, guildId, userId, explicitChannelId = null) {
   if (explicitChannelId) {
     const ch = await client.channels.fetch(explicitChannelId).catch(() => null);
-    if (ch && (ch.type === ChannelType.GuildVoice || ch.type === 2)) return ch;
+    if (isVoiceOrStageChannel(ch)) return ch;
   }
   const tracked = voiceChannelFor(guildId, userId);
   if (tracked) {
     const ch = await client.channels.fetch(tracked).catch(() => null);
-    if (ch) return ch;
+    if (isVoiceOrStageChannel(ch)) return ch;
   }
   const guild = await client.guilds.fetch(guildId).catch(() => null);
   if (!guild) return null;
   const channels = guild.channels?.cache ? [...guild.channels.cache.values()] : [];
   for (const ch of channels) {
-    if (ch.type !== ChannelType.GuildVoice && ch.type !== 2) continue;
+    if (!isVoiceOrStageChannel(ch)) continue;
     const members = ch.members;
     if (members?.has?.(userId) || members?.cache?.has?.(userId)) return ch;
   }
@@ -111,7 +118,7 @@ function applyVoiceState(data) {
   const userId = data.user_id || data.userId || data.member?.user?.id;
   const channelId = data.channel_id || data.channelId || null;
   if (!guildId || !userId) return null;
-  noteVoiceState(guildId, userId, channelId);
+  noteVoiceState(guildId, userId, channelId, data);
   return {guildId: String(guildId), userId: String(userId), channelId: channelId ? String(channelId) : null};
 }
 
@@ -142,6 +149,25 @@ client.on(Events.VoiceStatesSync, (data) => {
     }
   } catch (err) {
     console.error('voice state sync error', err);
+  }
+});
+
+client.on(Events.StageVoiceStatesSync, (data) => {
+  try {
+    const guildId = data.guildId || data.guild_id;
+    const channelId = data.channelId || data.channel_id;
+    replaceStageChannelVoiceStates(
+      guildId,
+      channelId,
+      data.voiceStates || data.voice_states || [],
+    );
+    if (guildId) {
+      onVoicePresenceChange(client, {guildId: String(guildId)}).catch((err) =>
+        console.error('auto-stop stage sync', err),
+      );
+    }
+  } catch (err) {
+    console.error('stage voice sync error', err);
   }
 });
 
@@ -390,7 +416,12 @@ client.on(Events.MessageCreate, async (message) => {
           voiceId = await resolveChannelRef(guild, {name: opts.voiceChannelName});
         }
         if (!voiceId) {
-          await message.reply(`Could not find voice channel **#${opts.voiceChannelName || ''}**.`);
+          await message.reply(`Could not find voice/stage channel **#${opts.voiceChannelName || ''}**.`);
+          return;
+        }
+        const voiceCh = await client.channels.fetch(voiceId).catch(() => null);
+        if (!isVoiceOrStageChannel(voiceCh)) {
+          await message.reply('`voice:` must be a voice or **stage** channel.');
           return;
         }
         patch.voiceChannelId = voiceId;
@@ -578,10 +609,17 @@ client.on(Events.MessageCreate, async (message) => {
       }
       if (!opts.voiceChannelId) {
         const hint = opts.voiceChannelName
-          ? `Could not find voice channel **#${opts.voiceChannelName}**.`
-          : 'Please include a voice channel, e.g. voice:#General.';
+          ? `Could not find voice/stage channel **#${opts.voiceChannelName}**.`
+          : 'Please include a voice or stage channel, e.g. voice:#General.';
         await message.reply(hint);
         return;
+      }
+      {
+        const voiceCh = await client.channels.fetch(opts.voiceChannelId).catch(() => null);
+        if (!isVoiceOrStageChannel(voiceCh)) {
+          await message.reply('`voice:` must be a voice or **stage** channel.');
+          return;
+        }
       }
       if (opts.notesChannelName && !opts.notesChannelId) {
         await message.reply(`Could not find notes channel **#${opts.notesChannelName}**. Check the name and try again.`);
@@ -738,7 +776,7 @@ client.on(Events.MessageCreate, async (message) => {
       const explicit = startOpts.voiceChannelId || extractChannelId(rest);
       const voice = await findUserVoiceChannel(client, message.guildId, message.author.id, explicit);
       if (!voice) {
-        await message.reply('Join a voice channel first (or pass `voice:#General`), then run `!meeting start`.');
+        await message.reply('Join a voice or stage channel first (or pass `voice:#General`), then run `!meeting start`.');
         return;
       }
 

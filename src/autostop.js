@@ -1,7 +1,7 @@
 /** Stop recording when the meeting voice channel stays empty of humans. */
 
 import {getActive, listActive, stopRecording} from './recorder.js';
-import {usersInChannel} from './voicePresence.js';
+import {speakersInChannel} from './voicePresence.js';
 import {AUTO_STOP_EMPTY_MS, humansPresent, shouldAutoStop} from './autostopRules.js';
 import {finalizeRecordingSession} from './finishRecording.js';
 import {getMeeting} from './store.js';
@@ -55,7 +55,8 @@ async function isRecordingChannelEmpty(client, session) {
   for (let attempt = 0; attempt < 3; attempt++) {
     if (!sessionStillRecording(session)) return false;
 
-    const present = usersInChannel(session.guildId, session.channelId).map(String).filter(Boolean);
+    // Stages: only speakers keep recording alive (audience alone does not).
+    const present = speakersInChannel(session.guildId, session.channelId).map(String).filter(Boolean);
     const unknown = present.filter((id) => !classified.has(id));
     if (unknown.length) {
       const guild = await client.guilds?.fetch?.(session.guildId).catch(() => null);
@@ -159,7 +160,9 @@ async function finalizeAutoStop(client, stopped) {
   try {
     await notify(
       `⏹️ **Recording stopped:** “${stopped.title || 'Voice meeting'}”\n` +
-        `No one was in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`,
+        (stopped.isStage
+          ? `No speakers were in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`
+          : `No one was in <#${stopped.channelId}> for **${emptyMinutesLabel()}**, so recording ended. Processing notes…`),
     );
   } catch (err) {
     console.error('auto-stop announce failed', id, err);

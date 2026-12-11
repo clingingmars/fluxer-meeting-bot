@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import {Writer} from 'wav';
-import {getVoiceManager, LiveKitRtcConnection} from '@fluxerjs/voice';
+import {getVoiceManager, LiveKitRtcConnection, parseParticipantUserId} from '@fluxerjs/voice';
 import {speakerWavPath} from './store.js';
 import {noteChunk} from './speakers.js';
+import {ensureLiveStage, isStageChannel} from './voiceChannels.js';
 
 /** @type {Map<string, any>} */
 const active = new Map();
@@ -24,9 +25,8 @@ function stopSubs(session) {
   session.subs = [];
 }
 
-function detachConnection(session) {
-  stopSubs(session);
-  const conn = session.connection;
+/** Remove recording listeners from a connection without stopping it (used on migrate). */
+function detachConnectionListeners(conn) {
   if (!conn) return;
   try {
     conn.removeAllListeners?.('audioFrame');
@@ -35,6 +35,13 @@ function detachConnection(session) {
     conn.removeAllListeners?.('serverLeave');
     conn.removeAllListeners?.('error');
   } catch {}
+}
+
+function detachConnection(session) {
+  stopSubs(session);
+  const conn = session.connection;
+  if (!conn) return;
+  detachConnectionListeners(conn);
   try {
     conn.stop?.();
   } catch {}
@@ -55,6 +62,25 @@ function leaveGuildIfUnowned(session) {
 
 function botUserId(session) {
   return session.client?.user?.id ? String(session.client.user.id) : null;
+}
+
+/** Normalize LiveKit identities (`user_…`, `m:…`) to Fluxer user ids when possible. */
+function accountIdFromParticipant(participantId) {
+  const raw = String(participantId || '');
+  if (!raw) return '';
+  return parseParticipantUserId(raw) || raw;
+}
+
+async function endStageInstance(channel, reason) {
+  if (!channel) return;
+  try {
+    const instance = channel.stageInstance || (await channel.fetchStageInstance?.().catch(() => null));
+    if (instance?.delete) {
+      await instance.delete({disconnectAll: false, reason});
+    }
+  } catch (err) {
+    console.warn('end stage failed', channel.id, err?.message || err);
+  }
 }
 
 function ensureTrack(session, participantId, sampleRate) {
@@ -80,24 +106,37 @@ function ensureTrack(session, participantId, sampleRate) {
   return track;
 }
 
+/**
+ * Subscribe to a LiveKit participant identity.
+ * `session.subscribed` keys are the exact identity string passed to LiveKit
+ * (not the normalized account id), so a later `speakerStart` with `user_…` /
+ * `m:…` is not skipped after a pre-subscribe with a plain user id.
+ */
 function subscribeSpeaker(session, connection, participantId) {
-  const id = String(participantId || '');
+  const identity = String(participantId || '');
+  if (!identity) return;
+  const id = accountIdFromParticipant(identity);
   if (!id || id === botUserId(session)) return;
-  if (session.subscribed.has(id)) return;
+  if (session.subscribed.has(identity)) return;
   try {
-    connection.subscribeParticipantAudio(id, {autoResubscribe: true});
+    connection.subscribeParticipantAudio(identity, {autoResubscribe: true});
     session.knownSpeakers.add(id);
-    session.subscribed.add(id);
+    session.subscribed.add(identity);
   } catch (err) {
-    console.error('subscribe speaker failed', id, err);
+    console.error('subscribe speaker failed', identity, err);
   }
 }
 
 function subscribeKnownSpeakers(session, connection) {
-  const ids = new Set(session.knownSpeakers);
   const present = session.voiceManager.listParticipantsInChannel(session.guildId, session.channelId) || [];
-  for (const id of present) ids.add(String(id));
-  for (const id of ids) subscribeSpeaker(session, connection, id);
+  for (const identity of present) {
+    subscribeSpeaker(session, connection, identity);
+  }
+  // Account ids we already heard — try them too; speakerStart will still
+  // subscribe the real LiveKit identity when it differs.
+  for (const id of session.knownSpeakers) {
+    subscribeSpeaker(session, connection, id);
+  }
 }
 
 function monoSamples(frame) {
@@ -118,20 +157,20 @@ function wireAudio(session, connection) {
   if (!(connection instanceof LiveKitRtcConnection)) return;
 
   stopSubs(session);
-  // Re-subscribe after a rejoin even if we already know these accounts.
+  // Re-subscribe after a rejoin/migrate even if we already know these accounts.
   session.subscribed.clear();
 
   connection.on('speakerStart', ({participantId}) => {
-    const id = String(participantId || '');
+    const id = accountIdFromParticipant(participantId);
     if (!id || id === botUserId(session)) return;
     session.knownSpeakers.add(id);
     session.participants.set(id, (session.participants.get(id) || 0) + 1);
-    subscribeSpeaker(session, connection, id);
+    subscribeSpeaker(session, connection, participantId);
   });
 
   connection.on('audioFrame', (frame) => {
     if (session.stopRequested) return;
-    const participantId = String(frame.participantId || '');
+    const participantId = accountIdFromParticipant(frame.participantId);
     if (!participantId || participantId === botUserId(session)) return;
     const samples = monoSamples(frame);
     if (!samples?.length) return;
@@ -156,7 +195,9 @@ function wireAudio(session, connection) {
   subscribeKnownSpeakers(session, connection);
 
   const onDrop = (reason) => {
-    if (session.stopRequested) return;
+    // Ignore disconnect from a connection we already migrated away from.
+    if (session.connection !== connection) return;
+    if (session.stopRequested || session.rejoining) return;
     if (session.dropped) return;
     session.dropped = true;
     session.droppedAt = Date.now();
@@ -181,8 +222,66 @@ function wireAudio(session, connection) {
   });
 }
 
+function attachMigrateHandler(session) {
+  if (session._migrateHandler) return;
+  const handler = (oldConnection, newConnection) => {
+    if (session.stopRequested || session.rejoining) return;
+    // Only follow a migrate of *this* session's connection. A null connection
+    // during rejoin/leave must not match another guild's migrate event.
+    if (!session.connection || session.connection !== oldConnection) return;
+    if (active.get(session.guildId) !== session) return;
+    console.log('voice connection migrated', session.guildId, session.channelId);
+    // Strip listeners from the old room so its disconnect cannot trigger rejoin.
+    stopSubs(session);
+    detachConnectionListeners(oldConnection);
+    session.connection = newConnection;
+    session.dropped = false;
+    session.dropReason = null;
+    wireAudio(session, newConnection);
+  };
+  session._migrateHandler = handler;
+  session.voiceManager.on('connectionMigrate', handler);
+}
+
+function detachMigrateHandler(session) {
+  if (!session?._migrateHandler || !session.voiceManager) return;
+  try {
+    session.voiceManager.off('connectionMigrate', session._migrateHandler);
+  } catch {}
+  session._migrateHandler = null;
+}
+
+async function joinRecordingChannel(voiceManager, channel, title) {
+  if (!isStageChannel(channel)) {
+    return {connection: await voiceManager.join(channel), createdStage: false};
+  }
+
+  let createdStage = false;
+  try {
+    createdStage = await ensureLiveStage(channel, title);
+  } catch (err) {
+    console.warn('ensure live stage failed', channel.id, err?.message || err);
+  }
+
+  try {
+    try {
+      const connection = await voiceManager.join(channel, {speaker: true});
+      return {connection, createdStage};
+    } catch (err) {
+      console.warn('stage speaker join failed; joining as audience', channel.id, err?.message || err);
+      const connection = await voiceManager.join(channel, {speaker: false});
+      return {connection, createdStage};
+    }
+  } catch (err) {
+    if (createdStage) {
+      await endStageInstance(channel, 'Meeting join failed');
+    }
+    throw err;
+  }
+}
+
 /**
- * Re-attach to the VC for an in-progress recording without closing the WAV.
+ * Re-attach to the VC/stage for an in-progress recording without closing the WAV.
  */
 export async function rejoinRecording(client, {guildId, channel = null} = {}) {
   const session = active.get(guildId);
@@ -211,7 +310,11 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
       throw new Error(`Could not find voice channel <#${session.channelId}>.`);
     }
 
-    const connection = await session.voiceManager.join(voiceChannel);
+    const {connection, createdStage} = await joinRecordingChannel(
+      session.voiceManager,
+      voiceChannel,
+      session.title,
+    );
     if (session.stopRequested || active.get(guildId) !== session) {
       try {
         connection.stop?.();
@@ -219,16 +322,23 @@ export async function rejoinRecording(client, {guildId, channel = null} = {}) {
       try {
         connection.disconnect?.();
       } catch {}
+      if (createdStage) {
+        await endStageInstance(voiceChannel, 'Meeting rejoin aborted');
+      }
       leaveGuildIfUnowned(session);
       throw new Error('Recording is already stopping.');
     }
     session.connection = connection;
     session.channelId = voiceChannel.id;
+    session.isStage = isStageChannel(voiceChannel);
+    // Keep ownership if we opened the stage on start or on this rejoin.
+    if (createdStage) session.createdStageInstance = true;
     session.client = client;
     session.dropped = false;
     session.dropReason = null;
     session.rejoinedAt = Date.now();
     session.autoRejoinAttempted = false;
+    attachMigrateHandler(session);
     wireAudio(session, connection);
     return session;
   } finally {
@@ -248,16 +358,19 @@ export async function startRecording({client, message, channel, notesChannelId =
   }
 
   const voiceManager = getVoiceManager(client);
-  const connection = await voiceManager.join(channel);
+  const meetingTitle = title || 'Voice meeting';
+  const {connection, createdStage} = await joinRecordingChannel(voiceManager, channel, meetingTitle);
   const sessionId = `${guildId}-${Date.now()}`;
 
   const session = {
     sessionId,
     guildId,
     channelId: channel.id,
+    isStage: isStageChannel(channel),
+    createdStageInstance: createdStage,
     textChannelId: message.channelId,
     notesChannelId: notesChannelId || message.channelId,
-    title: title || 'Voice meeting',
+    title: meetingTitle,
     meetingId: meetingId || null,
     startedBy: message.author.id,
     startedAt: Date.now(),
@@ -277,6 +390,7 @@ export async function startRecording({client, message, channel, notesChannelId =
     wavPaths: [],
   };
 
+  attachMigrateHandler(session);
   wireAudio(session, connection);
   active.set(guildId, session);
   return session;
@@ -289,6 +403,7 @@ export async function stopRecording(guildId) {
   session.stopRequested = true;
   session.dropped = false;
   active.delete(guildId);
+  detachMigrateHandler(session);
 
   try {
     detachConnection(session);
@@ -321,6 +436,11 @@ export async function stopRecording(guildId) {
       chunks: track.chunks,
     }));
   } finally {
+    // If we opened the stage for this recording, end it so the channel does not linger live.
+    if (session.createdStageInstance && session.isStage) {
+      const channel = await session.client.channels.fetch(session.channelId).catch(() => null);
+      await endStageInstance(channel, 'Meeting recording ended');
+    }
     leaveGuildIfUnowned(session);
   }
 
