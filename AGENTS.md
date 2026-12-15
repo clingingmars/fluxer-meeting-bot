@@ -1,4 +1,4 @@
-# VDC Meeting Bot — agent ops
+# VDC Meeting Bot (Event Bot) — agent ops
 
 ## Never restart during a live meeting
 
@@ -21,7 +21,13 @@ Only proceed if that exits 0. If it blocks, wait until the meeting ends (`!meeti
 
 Code edits on disk are fine; shipping them via rebuild is not, until the meeting is over.
 
-## Related: retention bot
+## Related compose projects
 
-Retention lives in a **separate** compose project: `/home/admin/vdc-retention-bot`.
-Never rebuild meeting-bot while deploying retention-bot. Prefer `docker compose up -d --build retention-bot` only from that directory, with `DRY_RUN=true` until verified.
+- **Gather calendar store:** `/home/admin/gather` (API on `127.0.0.1:8090` / `gather:8090` — private)
+- **Authenticated calendar UI:** `/home/admin/vdc-calendar` (`calendar-gate:3100`); `calendar.vetusdominium.com` proxies here only
+- **Retention:** `/home/admin/vdc-retention-bot` — never rebuild meeting-bot while deploying retention-bot
+
+## Data files
+
+- `data/meetings.json` — meetings (may include `gatherEventId` / `gatherUrl`)
+- `data/events.json` — calendar events (description, pings, RSVP, forum source, Gather ids)

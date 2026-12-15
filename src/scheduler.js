@@ -5,6 +5,8 @@ import {formatPings} from './mentions.js';
 import {postToAnnounceChannel} from './channelPost.js';
 import {maybeAutoStart} from './autostart.js';
 import {checkAutoStops} from './autostop.js';
+import {tickEvents} from './eventScheduler.js';
+import {calendarUrlForDisplay, gatherPublicUrl} from './gather.js';
 
 // 7d, 24h, 12h, 60m, 15m (minutes)
 const DEFAULT_REMINDS = (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,60,15')
@@ -13,9 +15,19 @@ const DEFAULT_REMINDS = (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,6
   .filter((n) => Number.isFinite(n) && n > 0)
   .sort((a, b) => b - a);
 
+async function meetingCalendarLine(meeting) {
+  const url = await calendarUrlForDisplay(meeting.gatherUrl);
+  return url ? `\nCalendar: ${url}` : '';
+}
+
 export function startScheduler(client) {
   const tick = async () => {
     await checkAutoStops(client);
+    try {
+      await tickEvents(client);
+    } catch (err) {
+      console.error('event scheduler tick failed', err);
+    }
 
     const now = Date.now();
     const meetings = listMeetings();
@@ -114,8 +126,9 @@ async function sendReminder(client, meeting, minutes) {
   const who = formatPings(meeting);
   const vc = meeting.voiceChannelId ? ` Voice: <#${meeting.voiceChannelId}>.` : '';
   const content =
-    `⏰ **Reminder:** “${meeting.title}” starts in **${minutes} min** (${formatWhen(meeting.startAt)}). ${who}${vc}\n` +
-    `Recording starts on its own if the creator or a pinged role is in that voice channel (from 30 minutes before). Otherwise join and run \`!meeting start\`.`;
+    `⏰ **Reminder:** “${meeting.title}” starts in **${minutes} min** (${formatWhen(meeting.startAt)}). ${who}${vc}` +
+    (await meetingCalendarLine(meeting)) +
+    `\nRecording starts on its own if the creator or a pinged role is in that voice channel (from 30 minutes before). Otherwise join and run \`!meeting start\`.`;
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: allowedMentionsFor(meeting),
@@ -133,8 +146,9 @@ async function sendStart(client, meeting) {
   const who = formatPings(meeting);
   const vc = meeting.voiceChannelId ? ` → <#${meeting.voiceChannelId}>` : '';
   const content =
-    `🟢 **Meeting now:** “${meeting.title}”${vc}\n${who}\n` +
-    `If you created this meeting or have a pinged role, join the voice channel and recording starts on its own. Otherwise run \`!meeting start\` from that channel.`;
+    `🟢 **Meeting now:** “${meeting.title}”${vc}\n${who}` +
+    (await meetingCalendarLine(meeting)) +
+    `\nIf you created this meeting or have a pinged role, join the voice channel and recording starts on its own. Otherwise run \`!meeting start\` from that channel.`;
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: allowedMentionsFor(meeting),
@@ -152,12 +166,18 @@ export async function announceScheduled(client, meeting) {
   const who = formatPings(meeting);
   const vc = meeting.voiceChannelId ? `\nVoice: <#${meeting.voiceChannelId}>` : '';
   const notes = meeting.notesChannelId ? `\nNotes: <#${meeting.notesChannelId}>` : '';
+  const [calLine, communityUrl] = await Promise.all([
+    meetingCalendarLine(meeting),
+    calendarUrlForDisplay(gatherPublicUrl()),
+  ]);
   const content =
     `📅 **Meeting scheduled:** “${meeting.title}”\n` +
     `When: **${formatWhen(meeting.startAt)}**${vc}${notes}\n` +
-    `${who}\n` +
-    `_Alerts: ${formatAlertList(meeting)}._ · \`#${meeting.id}\`\n` +
-    `_Recording starts on its own if the creator or a pinged role is in the voice channel, from 30 minutes before the start time._`;
+    `${who}` +
+    calLine +
+    `\n_Alerts: ${formatAlertList(meeting)}._ · \`#${meeting.id}\`\n` +
+    `_Recording starts on its own if the creator or a pinged role is in the voice channel, from 30 minutes before the start time._` +
+    (calLine ? '' : (communityUrl ? `\n_Community calendar: ${communityUrl}_` : ''));
   const result = await postToAnnounceChannel(client, meeting, {
     content,
     allowedMentions: allowedMentionsFor(meeting),

@@ -47,6 +47,9 @@ const WEEKDAYS = {
   sat: 6, saturday: 6,
 };
 
+const MONTH_ALT = 'january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec';
+const WEEKDAY_ALT = 'sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat';
+
 function pad(n) {
   return String(n).padStart(2, '0');
 }
@@ -55,8 +58,13 @@ function wallNow() {
   return new Date(new Date().toLocaleString('en-US', {timeZone: TZ}));
 }
 
+function wallAt(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return wallNow();
+  return new Date(new Date(Number(ms)).toLocaleString('en-US', {timeZone: TZ}));
+}
+
 /** Normalize American time phrases for easier matching. */
-function normalize(raw) {
+export function normalize(raw) {
   return String(raw || '')
     .trim()
     .replace(/[.,]/g, (ch) => (ch === ',' ? ' ' : '')) // drop periods (p.m. -> pm), commas to spaces
@@ -64,22 +72,45 @@ function normalize(raw) {
     .replace(/\ba\s*m\b/gi, 'am')
     .replace(/\bnoon\b/gi, '12:00pm')
     .replace(/\bmidnight\b/gi, '12:00am')
+    .replace(/\bstarting\s+at\b/gi, 'at')
+    .replace(/\baround\b/gi, ' ')
     .replace(/\bat\b/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
 /**
- * Parse a time fragment: 8pm, 8 pm, 8:30pm, 8:30 PM, 20:00, 8
- * Bare hour 1-12 without am/pm is treated as ambiguous -> prefer pm for meeting hours 1-11? 
- * Better: require am/pm for 1-12 unless 24h (>=13) or exactly with minutes in 24h form.
- * For bare "8" assume pm (club meetings). For "8:00" without ampm also assume pm if hour<=12.
+ * Parse a time fragment: 8pm, 8:30pm, 20:00, 6:30-7, 2ish, bare 8
  */
-function parseTimeFragment(text) {
-  const s = normalize(text);
+export function parseTimeFragment(text) {
+  let s = normalize(text);
   if (!s) return null;
 
-  let m = s.match(/^(\d{1,2}):(\d{2})\s*(am|pm)?$/i);
+  // Strip leading filler left after normalize
+  s = s.replace(/^(the|a|an)\s+/i, '').trim();
+
+  // Ranges: take the start — 6:30-7, 6:30-7pm, 6-7pm, 6:30–7
+  let m = s.match(/^(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)\s*[-–—~to]+\s*(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)$/i);
+  if (m) {
+    let left = m[1].trim();
+    const right = m[2].trim();
+    // If only the right side has am/pm, copy it to the left
+    const rightAmpm = right.match(/(am|pm)$/i)?.[1];
+    if (rightAmpm && !/(am|pm)$/i.test(left)) left = `${left}${rightAmpm}`;
+    return parseTimeFragment(left);
+  }
+
+  // Fuzzy: 2ish / 2-ish
+  m = s.match(/^(\d{1,2})(?:\s*)-?ish$/i);
+  if (m) {
+    let hour = Number(m[1]);
+    if (hour < 0 || hour > 23) return null;
+    if (hour >= 1 && hour <= 11) hour += 12; // meetings default PM
+    if (hour === 12) {/* noon */}
+    return {hour, minute: 0};
+  }
+
+  m = s.match(/^(\d{1,2}):(\d{2})\s*(am|pm)?$/i);
   if (m) {
     let hour = Number(m[1]);
     const minute = Number(m[2]);
@@ -90,9 +121,7 @@ function parseTimeFragment(text) {
       if (ampm === 'pm' && hour < 12) hour += 12;
       if (ampm === 'am' && hour === 12) hour = 0;
     } else if (hour <= 12) {
-      // American meetings: bare 1-12:mm defaults to PM
       if (hour < 12) hour += 12;
-      // 12:mm bare => noon (12), already correct
     } else if (hour > 23) {
       return null;
     }
@@ -112,7 +141,6 @@ function parseTimeFragment(text) {
   if (m) {
     let hour = Number(m[1]);
     if (hour >= 0 && hour <= 23) {
-      // bare hour: 13-23 = 24h; 1-12 default PM for meetings; 0 = midnight
       if (hour >= 1 && hour <= 11) hour += 12;
       return {hour, minute: 0};
     }
@@ -140,10 +168,82 @@ function chooseYear(base, year, monthIndex, day, hour, minute, yearExplicit) {
   return y;
 }
 
-/** Parse flexible American local times in America/New_York. */
-export function parseWhen(parts) {
+/**
+ * Parse a date-only token (no clock). Returns {year, monthIndex, day} in wall calendar.
+ * Defaults time will be applied by caller (noon).
+ */
+export function parseDateOnly(text, {baseMs} = {}) {
+  const base = wallAt(baseMs);
+  const raw = normalize(text);
+  if (!raw) return null;
+
+  // Month [the] D(st)? [YYYY]
+  let m = raw.match(
+    new RegExp(
+      `^(?:(${WEEKDAY_ALT})\\s+)?(${MONTH_ALT})\\.?\\s+(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+(\\d{4}))?$`,
+      'i',
+    ),
+  );
+  if (m) {
+    const month = MONTHS[m[2].toLowerCase().replace(/\.$/, '')];
+    const day = Number(m[3]);
+    const yearExplicit = Boolean(m[4]);
+    let year = yearExplicit ? Number(m[4]) : base.getFullYear();
+    if (month == null || day < 1 || day > 31) return null;
+    year = chooseYear(base, year, month, day, 12, 0, yearExplicit);
+    return {year, monthIndex: month, day};
+  }
+
+  // Numeric M/D[/YY]
+  m = raw.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?$/);
+  if (m) {
+    let month = Number(m[1]) - 1;
+    let day = Number(m[2]);
+    if (Number(m[1]) > 12 && Number(m[2]) <= 12) {
+      day = Number(m[1]);
+      month = Number(m[2]) - 1;
+    }
+    const yearExplicit = Boolean(m[3]);
+    let year = yearExplicit ? Number(m[3]) : base.getFullYear();
+    if (yearExplicit && year < 100) year += 2000;
+    if (month < 0 || month > 11 || day < 1 || day > 31) return null;
+    year = chooseYear(base, year, month, day, 12, 0, yearExplicit);
+    return {year, monthIndex: month, day};
+  }
+
+  return null;
+}
+
+/** Combine a parsed date-only with a time fragment (or noon). */
+export function combineDateAndTime(dateParts, timeText, {baseMs} = {}) {
+  if (!dateParts) return null;
+  const time = timeText ? parseTimeFragment(timeText) : {hour: 12, minute: 0};
+  if (!time) return null;
+  const base = wallAt(baseMs);
+  let {year, monthIndex, day} = dateParts;
+  year = chooseYear(base, year, monthIndex, day, time.hour, time.minute, true);
+  // chooseYear with yearExplicit true keeps year — but dateParts year already chose.
+  // Re-run choose only if the combined clock makes it past relative to base and year wasn't from explicit YYYY.
+  return buildUtc(year, monthIndex, day, time.hour, time.minute);
+}
+
+function advanceToWeekday(base, want, {forceNextWeekIfSame = false} = {}) {
+  const target = new Date(base);
+  let add = (want - target.getDay() + 7) % 7;
+  if (add === 0 && forceNextWeekIfSame) add = 7;
+  if (add === 0 && target.getTime() <= base.getTime()) add = 7;
+  target.setDate(target.getDate() + add);
+  return target;
+}
+
+/**
+ * Parse flexible American local times in America/New_York.
+ * @param {string|string[]} parts
+ * @param {{baseMs?: number}} [opts] — wall-clock reference for relative phrases
+ */
+export function parseWhen(parts, opts = {}) {
   const original = Array.isArray(parts) ? parts.join(' ') : String(parts || '');
-  const raw = normalize(original);
+  let raw = normalize(original);
   if (!raw) return null;
 
   // Absolute ISO / epoch
@@ -160,46 +260,90 @@ export function parseWhen(parts) {
     const n = Number(rel[1]);
     const u = rel[2].toLowerCase();
     const mult = u.startsWith('d') ? 86400000 : u.startsWith('h') ? 3600000 : 60000;
-    return Date.now() + n * mult;
+    const from = opts.baseMs != null ? Number(opts.baseMs) : Date.now();
+    return from + n * mult;
   }
 
-  const base = wallNow();
+  const base = wallAt(opts.baseMs);
 
-  // Split date-ish prefix and trailing time
-  // Try month-name forms first
-  let m = raw.match(
-    /^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?\s+(.+)$/i,
+  // Strip optional leading "on "
+  raw = raw.replace(/^on\s+/i, '');
+
+  // tonight / today / tomorrow [time]
+  let m = raw.match(/^(tonight|today|tomorrow)(?:\s+(.+))?$/i);
+  if (m) {
+    const kind = m[1].toLowerCase();
+    const time = m[2] ? parseTimeFragment(m[2]) : (kind === 'tonight' ? {hour: 19, minute: 0} : {hour: 12, minute: 0});
+    if (!time) return null;
+    const target = new Date(base);
+    if (kind === 'tomorrow') target.setDate(target.getDate() + 1);
+    // tonight/today: same wall day as base
+    return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), time.hour, time.minute);
+  }
+
+  // this Saturday [time]
+  m = raw.match(new RegExp(`^this\\s+(${WEEKDAY_ALT})(?:\\s+(.+))?$`, 'i'));
+  if (m) {
+    const want = WEEKDAYS[m[1].toLowerCase()];
+    const time = m[2] ? parseTimeFragment(m[2]) : {hour: 12, minute: 0};
+    if (want == null || !time) return null;
+    const target = advanceToWeekday(base, want, {forceNextWeekIfSame: false});
+    // If same weekday and time already past, jump a week
+    target.setHours(time.hour, time.minute, 0, 0);
+    if (target.getTime() <= base.getTime()) {
+      target.setDate(target.getDate() + 7);
+    }
+    return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), time.hour, time.minute);
+  }
+
+  // Weekday + Month [the] D + time  — "Saturday December the 12th 4 pm" / "Wednesday Dec 9 6PM"
+  m = raw.match(
+    new RegExp(
+      `^(?:(${WEEKDAY_ALT})\\s+)?(${MONTH_ALT})\\.?\\s+(?:the\\s+)?(\\d{1,2})(?:st|nd|rd|th)?(?:\\s+(\\d{4}))?\\s+(.+)$`,
+      'i',
+    ),
   );
   if (m) {
-    const month = MONTHS[m[1].toLowerCase().replace(/\.$/, '')];
-    const day = Number(m[2]);
-    const yearExplicit = Boolean(m[3]);
-    let year = yearExplicit ? Number(m[3]) : base.getFullYear();
-    const time = parseTimeFragment(m[4]);
-    if (time == null || month == null || day < 1 || day > 31) return null;
-    year = chooseYear(base, year, month, day, time.hour, time.minute, yearExplicit);
-    return buildUtc(year, month, day, time.hour, time.minute);
+    const month = MONTHS[m[2].toLowerCase().replace(/\.$/, '')];
+    const day = Number(m[3]);
+    const yearExplicit = Boolean(m[4]);
+    let year = yearExplicit ? Number(m[4]) : base.getFullYear();
+    const time = parseTimeFragment(m[5]);
+    if (time != null && month != null && day >= 1 && day <= 31) {
+      year = chooseYear(base, year, month, day, time.hour, time.minute, yearExplicit);
+      return buildUtc(year, month, day, time.hour, time.minute);
+    }
   }
 
-  // Month day, year time with comma already normalized away: "December 6 2026 8pm"
+  // Month [the] D [year] time — without requiring time in first pattern when "the" present
+  // (covered above). Date-only month form:
+  const dateOnly = parseDateOnly(raw, {baseMs: opts.baseMs});
+  if (dateOnly) {
+    return buildUtc(dateOnly.year, dateOnly.monthIndex, dateOnly.day, 12, 0);
+  }
+
+  // Month day year time (legacy explicit)
   m = raw.match(
-    /^(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?\s+(\d{4})\s+(.+)$/i,
+    new RegExp(
+      `^(${MONTH_ALT})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s+(\\d{4})\\s+(.+)$`,
+      'i',
+    ),
   );
   if (m) {
     const month = MONTHS[m[1].toLowerCase()];
     const day = Number(m[2]);
     const year = Number(m[3]);
     const time = parseTimeFragment(m[4]);
-    if (time == null || month == null) return null;
-    return buildUtc(year, month, day, time.hour, time.minute);
+    if (time != null && month != null) {
+      return buildUtc(year, month, day, time.hour, time.minute);
+    }
   }
 
-  // Numeric US date: 12/6/2026 8pm, 12/6 8pm, 12-6-26 8:30pm
+  // Numeric US date + time: 12/6/2026 8pm
   m = raw.match(/^(\d{1,2})[\/\-](\d{1,2})(?:[\/\-](\d{2,4}))?\s+(.+)$/);
   if (m) {
     let month = Number(m[1]) - 1;
     let day = Number(m[2]);
-    // only swap if clearly D/M (first > 12)
     if (Number(m[1]) > 12 && Number(m[2]) <= 12) {
       day = Number(m[1]);
       month = Number(m[2]) - 1;
@@ -208,51 +352,46 @@ export function parseWhen(parts) {
     let year = yearExplicit ? Number(m[3]) : base.getFullYear();
     if (yearExplicit && year < 100) year += 2000;
     const time = parseTimeFragment(m[4]);
-    if (time == null || month < 0 || month > 11 || day < 1 || day > 31) return null;
-    year = chooseYear(base, year, month, day, time.hour, time.minute, yearExplicit);
-    return buildUtc(year, month, day, time.hour, time.minute);
+    if (time != null && month >= 0 && month <= 11 && day >= 1 && day <= 31) {
+      year = chooseYear(base, year, month, day, time.hour, time.minute, yearExplicit);
+      return buildUtc(year, month, day, time.hour, time.minute);
+    }
   }
 
   // next <weekday> <time>
-  m = raw.match(/^next\s+(sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat)\s+(.+)$/i);
+  m = raw.match(new RegExp(`^next\\s+(${WEEKDAY_ALT})\\s+(.+)$`, 'i'));
   if (m) {
     const want = WEEKDAYS[m[1].toLowerCase()];
     const time = parseTimeFragment(m[2]);
-    if (time == null || want == null) return null;
-    let target = new Date(base);
-    target.setHours(time.hour, time.minute, 0, 0);
-    let add = (want - target.getDay() + 7) % 7;
-    if (add === 0) add = 7; // next always future week if same day
-    target.setDate(target.getDate() + add);
-    return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), time.hour, time.minute);
+    if (time != null && want != null) {
+      const target = advanceToWeekday(base, want, {forceNextWeekIfSame: true});
+      return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), time.hour, time.minute);
+    }
   }
 
-  // today/tomorrow/weekday <time>
-  m = raw.match(/^(today|tomorrow|sunday|monday|tuesday|wednesday|thursday|friday|saturday|sun|mon|tue|tues|wed|weds|thu|thur|thurs|fri|sat)\s+(.+)$/i);
+  // today/tomorrow already handled. Weekday <time> (no month)
+  m = raw.match(new RegExp(`^(${WEEKDAY_ALT})\\s+(.+)$`, 'i'));
   if (m) {
     const dayToken = m[1].toLowerCase();
-    const time = parseTimeFragment(m[2]);
-    if (time == null) return null;
-    let target = new Date(base);
-    target.setHours(time.hour, time.minute, 0, 0);
-    if (dayToken === 'tomorrow') {
-      target.setDate(target.getDate() + 1);
-    } else if (dayToken !== 'today') {
-      const want = WEEKDAYS[dayToken];
-      const cur = target.getDay();
-      let add = (want - cur + 7) % 7;
-      if (add === 0 && target.getTime() <= base.getTime()) add = 7;
-      target.setDate(target.getDate() + add);
-    } else if (target.getTime() <= base.getTime()) {
-      target.setDate(target.getDate() + 1);
+    // If the rest looks like a month date, skip — handled above
+    if (!new RegExp(`^(${MONTH_ALT})\\b`, 'i').test(m[2])) {
+      const time = parseTimeFragment(m[2]);
+      if (time != null) {
+        const want = WEEKDAYS[dayToken];
+        const target = new Date(base);
+        target.setHours(time.hour, time.minute, 0, 0);
+        let add = (want - target.getDay() + 7) % 7;
+        if (add === 0 && target.getTime() <= base.getTime()) add = 7;
+        target.setDate(target.getDate() + add);
+        return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), time.hour, time.minute);
+      }
     }
-    return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), time.hour, time.minute);
   }
 
-  // Bare time only => today (or tomorrow if past)
+  // Bare time only => today (or tomorrow if past) — but NOT for extract merge (caller decides)
   const bare = parseTimeFragment(raw);
   if (bare) {
-    let target = new Date(base);
+    const target = new Date(base);
     target.setHours(bare.hour, bare.minute, 0, 0);
     if (target.getTime() <= base.getTime()) target.setDate(target.getDate() + 1);
     return buildUtc(target.getFullYear(), target.getMonth(), target.getDate(), bare.hour, bare.minute);
@@ -293,7 +432,7 @@ function zonedTimeToUtc(localIso, timeZone) {
 }
 
 /** Test helper: format parsed result in TZ. */
-export function debugParse(raw) {
-  const ms = parseWhen(String(raw).split(/\s+/));
+export function debugParse(raw, opts = {}) {
+  const ms = parseWhen(String(raw).split(/\s+/), opts);
   return ms == null ? null : {ms, label: formatWhen(ms), iso: new Date(ms).toISOString()};
 }

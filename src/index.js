@@ -17,6 +17,9 @@ import {isGuildVoiceOrStageChannel} from './voiceChannels.js';
 import {maybeAutoStartFromVoice} from './autostart.js';
 import {clearAutoStop, onVoicePresenceChange, syncAutoStopForSession} from './autostop.js';
 import {finalizeRecordingSession} from './finishRecording.js';
+import {handleEventCommand} from './eventCommands.js';
+import {calendarUrlForDisplay, calendarUrlVerified, cancelGatherEvent, gatherConfigured, syncMeetingToGather} from './gather.js';
+import {onThreadCreate, backfillWatchedForums, watchedForumIds} from './forumEvents.js';
 
 const PREFIX = process.env.BOT_PREFIX || '!';
 const CMD = (process.env.COMMAND_NAME || 'meeting').toLowerCase();
@@ -32,8 +35,10 @@ if (!TOKEN) {
   process.exit(1);
 }
 
-const HELP = `**Fluxer Meeting Bot**
-Records voice meetings (and **stage** channels), saves **Word (.docx)** notes, and schedules reminders.
+const HELP = `**Fluxer Event Bot — meetings**
+Records voice meetings (and **stage** channels), saves **Word (.docx)** notes, schedules reminders, and syncs **title + time** to the community calendar (Gather).
+
+Calendar-only events (description, role pings, RSVP, no recording): \`${PREFIX}event help\`
 
 **Record a meeting**
 1. Join a voice or stage channel.
@@ -75,7 +80,7 @@ Edit/cancel: meeting creator or a **manager role** (see \`MANAGER_ROLE_NAMES\`).
 
 **Other**
 • \`${PREFIX}${CMD} list\` / \`${PREFIX}${CMD} status\` / \`${PREFIX}${CMD} rejoin\` / \`${PREFIX}${CMD} templates\` / \`${PREFIX}${CMD} cancel <id>\` / \`${PREFIX}${CMD} help\`
-Alias: \`${PREFIX}meet …\``;
+Alias: \`${PREFIX}meet …\` · Events: \`${PREFIX}event …\``;
 
 function newId() {
   return randomBytes(3).toString('hex');
@@ -172,7 +177,7 @@ client.on(Events.StageVoiceStatesSync, (data) => {
 });
 
 function profileBio() {
-  return `Meeting notifications and written notes. Try \`${PREFIX}${CMD} help\``;
+  return `Meetings, calendar events, and notes. Try \`${PREFIX}event help\` or \`${PREFIX}${CMD} help\``;
 }
 
 /** Server profile line, same shape as the retention bot's bio. */
@@ -196,19 +201,36 @@ async function publishProfileBio() {
   }
 }
 
-client.on(Events.Ready, () => {
+client.on(Events.Ready, async () => {
   console.log(`Logged in as ${client.user?.username} (${client.user?.id})`);
   try {
-    // Playing !meeting help
     client.user?.setPresence?.({
       status: 'online',
-      activities: [{ name: `${PREFIX}${CMD} help`, type: 0 }],
+      activities: [{ name: `${PREFIX}event help`, type: 0 }],
     });
   } catch (err) {
     console.error('setPresence failed', err);
   }
+  try {
+    const {publishBotGuildIds} = await import('./calendarGuilds.js');
+    publishBotGuildIds(client);
+  } catch (err) {
+    console.error('calendar guilds publish failed', err);
+  }
   publishProfileBio().catch((err) => console.error('profile bio failed', err));
+  calendarUrlVerified().catch((err) => console.error('calendar url verify failed', err));
   startScheduler(client);
+  if (watchedForumIds().length) {
+    setTimeout(() => {
+      backfillWatchedForums(client)
+        .then((s) => console.log('startup forum backfill', s))
+        .catch((err) => console.error('startup forum backfill failed', err));
+    }, 8_000);
+  }
+});
+
+client.on(Events.ThreadCreate, (thread) => {
+  onThreadCreate(client, thread).catch((err) => console.error('threadCreate handler', err));
 });
 
 client.on(Events.MessageCreate, async (message) => {
@@ -216,6 +238,15 @@ client.on(Events.MessageCreate, async (message) => {
     if (message.author?.bot || !message.content) return;
     const parsed = parsePrefixCommand(message.content, PREFIX);
     if (!parsed) return;
+
+    if (parsed.command === 'event') {
+      const args = parsed.args;
+      const sub = (args[0] || 'help').toLowerCase().replace(/:$/, '');
+      const rest = args.slice(1);
+      await handleEventCommand(client, message, sub, rest);
+      return;
+    }
+
     if (parsed.command !== CMD && parsed.command !== 'meet') return;
 
     const args = parsed.args;
@@ -335,7 +366,14 @@ client.on(Events.MessageCreate, async (message) => {
         await message.reply('Only the meeting creator or a manager can cancel this meeting.');
         return;
       }
-      const ok = removeMeeting(id) || updateMeeting(id, {status: 'cancelled'});
+      if (meeting.gatherEventId && gatherConfigured()) {
+        try {
+          await cancelGatherEvent(meeting.gatherEventId);
+        } catch (err) {
+          console.error('gather cancel meeting failed', err);
+        }
+      }
+      const ok = updateMeeting(id, {status: 'cancelled', updatedAt: Date.now()}) || removeMeeting(id);
       await message.reply(ok ? `Cancelled \`#${id}\`.` : `No meeting \`#${id}\`.`);
       return;
     }
@@ -494,11 +532,22 @@ client.on(Events.MessageCreate, async (message) => {
       }
 
       const updated = updateMeeting(id, {...patch, updatedAt: Date.now(), updatedBy: message.author.id});
+      let gatherNote = '';
+      if (gatherConfigured()) {
+        const sync = await syncMeetingToGather(updated);
+        if (sync.ok) {
+          updateMeeting(id, {gatherEventId: sync.gatherEventId, gatherUrl: sync.gatherUrl});
+          const calUrl = await calendarUrlForDisplay(sync.gatherUrl);
+          gatherNote = calUrl ? `\n  · calendar: ${calUrl}` : '';
+        } else if (!sync.skipped) {
+          gatherNote = `\n  · calendar sync failed: ${sync.error}`;
+        }
+      }
       const optsLine = formatMeetingOptions(updated, {multiline: true});
       await message.reply({
         content:
           `Updated \`#${updated.id}\` **${updated.title}**.\n` +
-          `Changed:\n${changed.map((c) => `  · ${c}`).join('\n')}\n` +
+          `Changed:\n${changed.map((c) => `  · ${c}`).join('\n')}${gatherNote}\n` +
           `Current:\n${optsLine}`,
         allowedMentions: NO_PING_MENTIONS,
       });
@@ -669,6 +718,20 @@ client.on(Events.MessageCreate, async (message) => {
         createdAt: Date.now(),
       });
 
+      let gatherNote = '';
+      if (gatherConfigured()) {
+        const sync = await syncMeetingToGather(meeting);
+        if (sync.ok) {
+          updateMeeting(meeting.id, {gatherEventId: sync.gatherEventId, gatherUrl: sync.gatherUrl});
+          meeting.gatherEventId = sync.gatherEventId;
+          meeting.gatherUrl = sync.gatherUrl;
+          const calUrl = await calendarUrlForDisplay(sync.gatherUrl);
+          gatherNote = calUrl ? ` Calendar: ${calUrl}.` : '';
+        } else if (!sync.skipped) {
+          gatherNote = ` _(Calendar sync failed: ${sync.error})_`;
+        }
+      }
+
       let announced = false;
       try {
         announced = await announceScheduled(client, meeting);
@@ -701,6 +764,7 @@ client.on(Events.MessageCreate, async (message) => {
           alertsNote +
           pingNote +
           tplNote +
+          gatherNote +
           ' Recording starts on its own if you, or someone with a pinged role, are in that voice channel from 30 minutes before the start time.' +
           (announced ? '' : '\n_(Could not post the schedule announcement — check bot permissions in that channel.)_'),
         allowedMentions: NO_PING_MENTIONS,

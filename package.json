@@ -2,7 +2,7 @@
   "name": "fluxer-meeting-bot",
   "version": "1.0.0",
   "private": false,
-  "description": "Self-hosted Fluxer bot for recording meetings, Word notes, scheduling, and reminders",
+  "description": "Fluxer Event Bot: meeting recording/notes plus calendar events synced to Gather",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -10,7 +10,7 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node test-time.mjs && node test-autostart.mjs && node test-autostop.mjs && node test-voice-presence.mjs && node test-notes-preview.mjs && node test-notes-forum-title.mjs && node test-speakers.mjs",
+    "test": "node test-time.mjs && node test-extract-when.mjs && node test-event-options.mjs && node test-autostart.mjs && node test-autostop.mjs && node test-voice-presence.mjs && node test-notes-preview.mjs && node test-notes-forum-title.mjs && node test-speakers.mjs && node test-calendar-url.mjs",
     "test:time": "node test-time.mjs"
   },
   "dependencies": {

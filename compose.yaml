@@ -19,13 +19,19 @@ services:
     secrets:
       - source: fluxer_bot_token
         target: fluxer_bot_token
+      - source: gather_user
+        target: gather_user
+      - source: gather_password
+        target: gather_password
     command:
       - sh
       - -c
       - 'export FLUXER_BOT_TOKEN="$$(cat /run/secrets/fluxer_bot_token)"; exec npm start'
     depends_on:
       - whisper-gate
-    networks: [meeting]
+    networks:
+      meeting: {}
+      calendar-net: {}
 
   # Starts whisper when a transcription is requested and stops it when idle.
   whisper-gate:
@@ -68,6 +74,9 @@ services:
 
 networks:
   meeting:
+  calendar-net:
+    external: true
+    name: calendar-net
 
 volumes:
   whisper-cache:
@@ -75,3 +84,7 @@ volumes:
 secrets:
   fluxer_bot_token:
     file: ./secrets/fluxer_bot_token
+  gather_user:
+    file: ./secrets/gather_user
+  gather_password:
+    file: ./secrets/gather_password

@@ -128,6 +128,7 @@ export async function postToAnnounceChannel(client, meeting, {
         threadId: String(thread.id),
         pinned,
         inForum: true,
+        message: msg,
       };
     }
   }
@@ -162,6 +163,12 @@ export async function postToAnnounceChannel(client, meeting, {
     return {ok: false, error: `channel type ${channel.type} cannot receive messages`};
   }
 
-  await channel.send({content, allowedMentions});
-  return {ok: true, channelId: String(channel.id), threadId: meeting.announceThreadId || null, pinned: false};
+  const msg = await channel.send({content, allowedMentions});
+  return {
+    ok: true,
+    channelId: String(channel.id),
+    threadId: meeting.announceThreadId || null,
+    pinned: false,
+    message: msg,
+  };
 }

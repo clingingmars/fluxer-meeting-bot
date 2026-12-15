@@ -1,99 +1,85 @@
-# Fluxer Meeting Bot
+# Fluxer Event Bot
 
-Self-hosted [Fluxer](https://fluxer.app) bot that records voice meetings, posts **Word (.docx)** notes (summary + transcript), and schedules reminders.
+Self-hosted [Fluxer](https://fluxer.app) bot for **Vetus Dominium**:
+
+- **Meetings** (`!meeting` / `!meet`) — record voice/stage, Word notes, schedule + reminders; sync **title + start time** to Gather
+- **Events** (`!event`) — calendar-only (no recording): title, description, role pings, RSVP reactions, forum import/backfill, Gather sync
+
+Community calendar: **https://calendar.vetusdominium.com** (Fluxer OAuth; guild membership required)  
+Personal ICS feed: emailed on first calendar login (and via **Email my feed** on the site). No public shared feed.  
+Multi-guild: members of several bot communities see a combined view. Gate service: `/home/admin/vdc-calendar`.
 
 ## Features
 
-- `!meeting start` / `!meeting stop` — record a voice or **stage** channel, transcribe with Whisper, optional LLM summary
-- Stage-aware: starts a live stage when needed, joins as a speaker when permitted, records speakers (not audience)
-- Autostops recording after **5 minutes** with no human speakers left (audience-only does not keep a stage recording alive)
-- `!meeting rejoin` — re-attach to VC/stage if the bot drops mid-meeting (also auto-retries once)
-- Skips Whisper on empty recordings so notes still deliver; suppresses schedule alerts after `start`
-- `!meeting schedule <when> | title:… | voice:#…` — announce + timed alerts
-- Configurable notes / reminders channels (including forums), role pings, alert offsets
-- Templates via `data/templates.json`
-- Forum-aware posts (`createPost`, optional `meetings` tag, pin announcements/reminders)
-- Manager-role permissions for edit/cancel (env-configurable)
+### Meetings
+- `!meeting start` / `stop` / `rejoin` — record + notes
+- `!meeting schedule …` — announce + timed alerts; upsert Gather (title + when)
+- Templates, autostart/autostop, forum notes posts
+
+### Events
+- `!event schedule <when> | title:… | desc:… | ping:Role1,Role2 | reminders:#ch | voice:#optional`
+- `!event edit` / `list` / `cancel` / `calendar` / `forums` / `forums backfill`
+- Watched forums (`FORUM_EVENT_CHANNEL_IDS`): new threads → calendar event + reply with link
+- Startup + manual backfill of **future-dated** open threads only
+- RSVP via ✅ / ❌ on event announces (not meetings)
 
 ## Requirements
 
 - Node.js **22.13+** (or Docker)
-- A Fluxer application + bot token on **your** instance
-- Bot invited to the community with permission to join voice/stages, send messages, manage threads/pins as needed
-- For stages: `MUTE_MEMBERS` or stage moderator (`MODERATE_STAGE` / manage+mute+move) so the bot can become a speaker and start a stage when recording
+- Fluxer bot token on **your** instance
+- Gather instance (see `/home/admin/gather`) + bot user credentials in `secrets/gather_user` and `secrets/gather_password`
 
 ## Quick start (Docker)
 
 ```bash
 cp .env.example .env
-# set FLUXER_INSTANCE_URL and FLUXER_BOT_TOKEN
-cp data/templates.example.json data/templates.json   # optional
+# set FLUXER_INSTANCE_URL, Gather URLs, FORUM_EVENT_CHANNEL_IDS
+printf '%s' 'BOT_TOKEN' > secrets/fluxer_bot_token && chmod 600 secrets/fluxer_bot_token
+# gather_user / gather_password from /home/admin/gather/secrets/bot_*
 docker compose up -d --build
 docker compose logs -f meeting-bot
 ```
 
-Then in Fluxer:
-
 ```
 !meeting help
-!meeting schedule tomorrow 3pm | title:Staff sync | voice:#General | reminders:#announcements | notes:#meeting-notes | ping:Staff
+!event help
+!event calendar
+!event schedule tomorrow 8pm | title:Raid Night | desc:Heroic progression | ping:Raiders | reminders:#events
 ```
 
 ## Configuration
 
-See `.env.example`. Important variables:
-
 | Variable | Purpose |
 |---|---|
-| `FLUXER_INSTANCE_URL` | Your Fluxer origin (required) |
-| `FLUXER_BOT_TOKEN` | Bot token (required) |
-| `TZ` | IANA timezone for parsing/display (default `America/New_York`) |
-| `MANAGER_ROLE_NAMES` | Roles that can edit/cancel (default `Admin,Moderator`) |
-| `DEFAULT_REMIND_MINUTES` | Alert offsets before start |
-| `AUTO_STOP_EMPTY_MS` | Empty-VC autostop delay in ms (default `300000` = 5 minutes) |
-| `OPENAI_*` | Optional OpenAI-compatible summary API |
-
-## Templates
-
-Copy `data/templates.example.json` to `data/templates.json` and point channels/roles at **your** community. With no file, templates are empty.
-
-```
-!meeting templates
-!meeting schedule staff | December 6th 8 PM
-```
-
-## Commands
-
-| Command | Description |
-|---|---|
-| `!meeting help` | Full help |
-| `!meeting start …` | Start recording |
-| `!meeting stop` | Stop, transcribe, deliver notes |
-| `!meeting rejoin` | Rejoin VC for an active recording |
-| `!meeting schedule …` | Schedule + announce |
-| `!meeting edit <id> …` | Partial update |
-| `!meeting list` / `status` / `cancel <id>` / `templates` | Management |
-
-Alias: `!meet …`
-
-## Privacy notes
-
-- Audio is transcribed by the bundled **faster-whisper** container on your host by default.
-- LLM summaries are **optional** and only sent if you configure an API key. Prefer providers that match your retention policy.
-- Do not commit `.env`, tokens, or `data/meetings.json`.
+| `FLUXER_INSTANCE_URL` | Fluxer origin |
+| `FLUXER_BOT_TOKEN` | Bot token (or secret file) |
+| `TZ` | IANA timezone (default `America/New_York`) |
+| `MANAGER_ROLE_NAMES` | Who can edit/cancel / run backfill |
+| `GATHER_BASE_URL` | Gather API (e.g. `http://172.17.0.1:8090`) |
+| `GATHER_PUBLIC_URL` | Authenticated calendar site (`https://calendar.vetusdominium.com`) |
+| `CALENDAR_BOT_GUILDS_FILE` | Optional path; bot publishes its guild IDs for the calendar gate |
+| `GATHER_USER_FILE` / `GATHER_PASSWORD_FILE` | Compose secrets for Gather bot user |
+| `GATHER_DEFAULT_DURATION_MINUTES` | Default end time (default 120) |
+| `FORUM_EVENT_CHANNEL_IDS` | Comma-separated forum channel IDs |
+| `DEFAULT_REMIND_MINUTES` | Alert offsets |
 
 ## Deploy
 
-Use Docker Compose on the host. **Never rebuild or restart while a meeting is recording** — recreating the container drops the bot from voice and clears its in-memory state.
+**Never rebuild while a meeting is recording.**
 
 ```bash
-git pull
 ./scripts/check-safe-to-deploy.sh
-docker compose up -d --build
-docker compose logs -f meeting-bot
+docker compose up -d --build meeting-bot whisper-gate
+docker compose create whisper
 ```
 
-The guard exits non-zero while any meeting has `status: "recording"`; wait for `!meeting stop`, then deploy. On an existing host, `docker compose up -d --build meeting-bot` rebuilds just the bot. The compose file reads the token from `secrets/fluxer_bot_token`, so create that file (mode `600`) if it is missing.
+Gather is a **separate** compose project: `/home/admin/gather`.
+
+## Privacy notes
+
+- Meeting audio is transcribed by the bundled faster-whisper container by default.
+- LLM summaries are optional.
+- Do not commit `.env`, tokens, or `data/*.json` with secrets.
 
 ## License
 
