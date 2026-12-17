@@ -7,10 +7,11 @@ import {formatWhen, parseWhen} from './time.js';
 import {
   formatPingLabelsSafe,
   NO_PING_MENTIONS,
+  REPLY_NOTIFY_MENTIONS,
   resolveChannelRef,
   resolvePingRoles,
 } from './mentions.js';
-import {canManageMeeting} from './permissions.js';
+import {canManageMeeting, memberHasManagerRole} from './permissions.js';
 import {
   calendarSubscribeHelp,
   calendarUrlForDisplay,
@@ -20,10 +21,15 @@ import {
   gatherPublicUrl,
   syncEventToGather,
 } from './gather.js';
-import {announceEventScheduled} from './eventScheduler.js';
-import {seedRsvpReactions} from './rsvp.js';
 import {backfillWatchedForums, watchedForumIds} from './forumEvents.js';
 import {channelBelongsToGuild, isGuildVoiceOrStageChannel} from './voiceChannels.js';
+import {
+  eventsEnabledForGuild,
+  eventsEnabledGlobally,
+  eventStatusSummary,
+  setGuildEventsEnabled,
+} from './eventSettings.js';
+import {buildPingAskContent, PING_ASK_MS} from './eventPingAsk.js';
 
 async function requireGuildChannel(client, channelId, guildId, label) {
   if (!channelId) return {ok: true, id: null};
@@ -52,6 +58,9 @@ Calendar events (no recording). Synced to Gather.
 • \`${PREFIX}event list\` / \`${PREFIX}event edit <id> | …\` / \`${PREFIX}event cancel <id>\`
 • \`${PREFIX}event calendar\` — Fluxer-gated calendar + personal ICS feed instructions
 • \`${PREFIX}event forums\` / \`${PREFIX}event forums backfill\` — watched forums + import future threads
+• \`${PREFIX}event off\` / \`${PREFIX}event on\` / \`${PREFIX}event status\` — managers: disable/enable events in this community
+
+Reminders and “event now” ping ✅ RSVPs plus the original poster (not role pings). The schedule announce may still ping a role after you confirm.
 
 **Subscribe**
 ${verified ? `• Site: ${gatherPublicUrl()} (Fluxer login; guild membership required)\n` : ''}• ${helpText}
@@ -59,6 +68,8 @@ Members of multiple bot communities see a **combined** calendar.
 
 Meetings (recording): \`${PREFIX}meeting help\``;
 }
+
+const ALWAYS_ALLOWED_WHEN_DISABLED = new Set(['help', 'on', 'off', 'status', 'calendar']);
 
 function defaultRemindMinutes(startAt, opts) {
   const raw = opts.remindMinutesOpt?.length
@@ -71,6 +82,61 @@ export async function handleEventCommand(client, message, sub, rest) {
   if (sub === 'help' || !sub) {
     await message.reply({content: await formatEventHelp(), allowedMentions: NO_PING_MENTIONS});
     return;
+  }
+
+  if (sub === 'status') {
+    if (!message.guildId) {
+      await message.reply('Check event status inside a community channel.');
+      return;
+    }
+    const s = eventStatusSummary(message.guildId);
+    await message.reply({
+      content:
+        `**Events status**\n` +
+        `· Global (\`EVENTS_ENABLED\`): **${s.globalOn ? 'on' : 'off'}**\n` +
+        `· This community: **${s.guildOn ? 'on' : 'off'}**\n` +
+        `· Effective: **${s.effective ? 'on' : 'off'}**`,
+      allowedMentions: NO_PING_MENTIONS,
+    });
+    return;
+  }
+
+  if (sub === 'off' || sub === 'on' || sub === 'disable' || sub === 'enable') {
+    if (!message.guildId) {
+      await message.reply('Toggle events inside a community channel.');
+      return;
+    }
+    const guild = await client.guilds.fetch(message.guildId).catch(() => null);
+    if (!(await memberHasManagerRole(guild, message.author.id))) {
+      await message.reply('Only a manager can turn events on or off.');
+      return;
+    }
+    if (!eventsEnabledGlobally()) {
+      await message.reply(
+        'Events are disabled globally (`EVENTS_ENABLED`). A community toggle cannot override that until the env is turned back on.',
+      );
+      return;
+    }
+    const enable = sub === 'on' || sub === 'enable';
+    setGuildEventsEnabled(message.guildId, enable);
+    await message.reply({
+      content: enable
+        ? 'Events are **on** for this community (`!event schedule`, forum import, and reminders).'
+        : 'Events are **off** for this community. Meetings are unchanged. Managers can run `!event on` to re-enable.',
+      allowedMentions: NO_PING_MENTIONS,
+    });
+    return;
+  }
+
+  if (!ALWAYS_ALLOWED_WHEN_DISABLED.has(sub)) {
+    if (!eventsEnabledGlobally()) {
+      await message.reply('Events are disabled globally (`EVENTS_ENABLED`).');
+      return;
+    }
+    if (message.guildId && !eventsEnabledForGuild(message.guildId)) {
+      await message.reply('Events are turned off in this community. A manager can run `!event on`.');
+      return;
+    }
   }
 
   if (sub === 'calendar') {
@@ -125,7 +191,7 @@ export async function handleEventCommand(client, message, sub, rest) {
       return;
     }
     const rows = listEvents()
-      .filter((e) => ['scheduled', 'notified'].includes(e.status) && e.startAt > Date.now() - 60_000)
+      .filter((e) => ['scheduled', 'notified', 'pending_announce'].includes(e.status) && e.startAt > Date.now() - 60_000)
       .filter((e) => e.guildId === message.guildId)
       .filter((e) => !String(e.id).startsWith('ask-') && !String(e.sourceThreadId || '').startsWith('ask:'))
       .sort((a, b) => a.startAt - b.startAt)
@@ -138,7 +204,8 @@ export async function handleEventCommand(client, message, sub, rest) {
       rows.map(async (e) => {
         const calUrl = await calendarUrlForDisplay(e.gatherUrl);
         const cal = calUrl ? ` · [calendar](${calUrl})` : '';
-        return `• \`#${e.id}\` **${e.title}** — ${formatWhen(e.startAt)}${cal}`;
+        const pending = e.status === 'pending_announce' ? ' · _awaiting ping confirm_' : '';
+        return `• \`#${e.id}\` **${e.title}** — ${formatWhen(e.startAt)}${cal}${pending}`;
       }),
     );
     const body = lines.join('\n');
@@ -149,7 +216,7 @@ export async function handleEventCommand(client, message, sub, rest) {
   if (sub === 'cancel') {
     const id = (rest[0] || '').replace(/^#/, '');
     const event = getEvent(id);
-    if (!event || !['scheduled', 'notified'].includes(event.status)) {
+    if (!event || !['scheduled', 'notified', 'pending_announce'].includes(event.status)) {
       await message.reply(`No cancellable event \`#${id}\`.`);
       return;
     }
@@ -382,6 +449,7 @@ export async function handleEventCommand(client, message, sub, rest) {
       );
       return;
     }
+    const now = Date.now();
     const event = addEvent({
       id: newId(),
       title: opts.title,
@@ -398,11 +466,14 @@ export async function handleEventCommand(client, message, sub, rest) {
       pingUserIds: resolved.pingUserIds,
       createdBy: message.author.id,
       mention: `<@${message.author.id}>`,
-      status: 'scheduled',
+      status: 'pending_announce',
+      awaitingPingFrom: message.author.id,
+      awaitingPingUntil: now + PING_ASK_MS,
+      awaitingPingChannelId: message.channelId,
       remindMinutes: defaultRemindMinutes(when, opts),
       remindAtStart: opts.remindAtStartOpt == null ? true : !!opts.remindAtStartOpt,
       sentReminders: {},
-      createdAt: Date.now(),
+      createdAt: now,
     });
 
     let gatherNote = '';
@@ -419,38 +490,19 @@ export async function handleEventCommand(client, message, sub, rest) {
       }
     }
 
-    let announced = false;
-    try {
-      const result = await announceEventScheduled(client, event);
-      announced = result.ok;
-      if (result.message) {
-        await seedRsvpReactions(result.message);
-        updateEvent(event.id, {rsvpMessageId: result.message.id});
-      } else if (result.threadId) {
-        const thread = await client.channels.fetch(result.threadId).catch(() => null);
-        const lastId = thread?.lastMessageId;
-        if (lastId && thread?.messages?.fetch) {
-          const msg = await thread.messages.fetch(lastId).catch(() => null);
-          if (msg) {
-            await seedRsvpReactions(msg);
-            updateEvent(event.id, {rsvpMessageId: msg.id});
-          }
-        }
-      }
-    } catch (err) {
-      console.error('event announce failed', err);
-    }
-
-    const safePing = formatPingLabelsSafe(resolved);
-    await message.reply({
+    // Reply to the schedule command so Fluxer notifies the creator about the ping ask.
+    const askMsg = await message.reply({
       content:
         `Scheduled event \`#${event.id}\` **${event.title}** for **${formatWhen(event.startAt)}**.` +
         (opts.voiceChannelId ? ` Voice (location): <#${opts.voiceChannelId}>.` : '') +
-        (safePing ? ` Ping: ${safePing}.` : '') +
         gatherNote +
-        (announced ? '' : '\n_(Could not post the announcement — check bot permissions.)_'),
-      allowedMentions: NO_PING_MENTIONS,
+        `\n\n${buildPingAskContent(event)}`,
+      allowedMentions: REPLY_NOTIFY_MENTIONS,
+      ping: true,
     });
+    if (askMsg?.id) {
+      updateEvent(event.id, {awaitingPingAskMessageId: String(askMsg.id)});
+    }
     return;
   }
 

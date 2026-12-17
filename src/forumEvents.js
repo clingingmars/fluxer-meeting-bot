@@ -5,12 +5,13 @@ import {ChannelType} from '@fluxerjs/core';
 import {extractWhenFromText} from './extractWhen.js';
 import {parseForumMeta} from './eventOptions.js';
 import {addEvent, findEventByThread, listEvents, removeEvent, updateEvent} from './eventStore.js';
-import {calendarUrlForDisplay, cancelGatherEvent, syncEventToGather, gatherConfigured} from './gather.js';
-import {resolvePingRoles, NO_PING_MENTIONS} from './mentions.js';
+import {cancelGatherEvent, syncEventToGather, gatherConfigured} from './gather.js';
+import {resolvePingRoles, NO_PING_MENTIONS, REPLY_NOTIFY_MENTIONS} from './mentions.js';
 import {isForumChannel, isThreadChannel} from './channelPost.js';
-import {seedRsvpReactions} from './rsvp.js';
-import {formatWhen} from './time.js';
 import {channelBelongsToGuild} from './voiceChannels.js';
+import {eventsEnabledForGuild} from './eventSettings.js';
+import {buildPingAskContent, PING_ASK_MS} from './eventPingAsk.js';
+import {finalizeEventAnnounce} from './eventScheduler.js';
 
 function newId() {
   return randomBytes(3).toString('hex');
@@ -35,13 +36,17 @@ async function starterContent(thread) {
   const name = thread.name || thread.topic || 'Event';
   let body = '';
   let baseMs = null;
+  let starterMessage = null;
   try {
     if (thread.messages?.fetch) {
       const fetched = await thread.messages.fetch({limit: 5});
       const list = fetched?.values ? [...fetched.values()] : Array.isArray(fetched) ? fetched : [];
       list.sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0));
-      if (list[0]?.content) body = String(list[0].content);
-      if (list[0]?.createdTimestamp != null) baseMs = Number(list[0].createdTimestamp);
+      if (list[0]) {
+        starterMessage = list[0];
+        if (list[0].content) body = String(list[0].content);
+        if (list[0].createdTimestamp != null) baseMs = Number(list[0].createdTimestamp);
+      }
     }
   } catch (err) {
     console.error('forum starter fetch failed', thread.id, err?.message || err);
@@ -49,7 +54,7 @@ async function starterContent(thread) {
   if (baseMs == null && thread.createdTimestamp != null) {
     baseMs = Number(thread.createdTimestamp);
   }
-  return {title: name, body, baseMs};
+  return {title: name, body, baseMs, starterMessage};
 }
 
 /**
@@ -66,24 +71,30 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     return 'error';
   }
 
-  const {title, body, baseMs} = await starterContent(thread);
+  const guildIdEarly = thread.guildId || thread.guild_id;
+  if (guildIdEarly && !eventsEnabledForGuild(guildIdEarly)) {
+    return 'error';
+  }
+
+  const {title, body, baseMs, starterMessage} = await starterContent(thread);
   const when = extractWhenFromText(title, body, {baseMs});
   if (!when) {
-    if (askIfUnparseable && thread.send) {
-      const asked = listEvents().some(
-        (e) => String(e.sourceThreadId) === String(thread.id) && e.unparseableAsked,
-      );
-      // Track ask via a stub? Simpler: react/check last bot messages is hard.
-      // Use a side file flag on a phantom — skip if we already replied recently.
+    if (askIfUnparseable && (starterMessage?.reply || thread.send)) {
       try {
         const marker = findEventByThread(`ask:${thread.id}`);
         if (!marker) {
-          await thread.send({
-            content:
-              'I could not find a clear date/time for a calendar event in this thread title or first message. ' +
-              'Include something like `Saturday 8pm` or `December 20 7 PM` and a manager can run `!event forums backfill`.',
-            allowedMentions: NO_PING_MENTIONS,
-          });
+          const unparseableContent =
+            'I could not find a clear date/time for a calendar event in this thread title or first message. ' +
+            'Include something like `Saturday 8pm` or `December 20 7 PM` and a manager can run `!event forums backfill`.';
+          if (starterMessage?.reply) {
+            await starterMessage.reply({
+              content: unparseableContent,
+              allowedMentions: REPLY_NOTIFY_MENTIONS,
+              ping: true,
+            });
+          } else {
+            await thread.send({content: unparseableContent, allowedMentions: NO_PING_MENTIONS});
+          }
           addEvent({
             id: `ask-${newId()}`,
             sourceThreadId: `ask:${thread.id}`,
@@ -125,6 +136,8 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     .filter(Boolean)
     .join('\n\n');
 
+  const ownerId = thread.ownerId || thread.owner_id || null;
+  const now = Date.now();
   const event = addEvent({
     id: newId(),
     title: String(title).slice(0, 200),
@@ -139,65 +152,76 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     pingEveryone: !!ping.pingEveryone,
     pingHere: !!ping.pingHere,
     pingUserIds: ping.pingUserIds || [],
-    createdBy: thread.ownerId || thread.owner_id || null,
-    status: 'scheduled',
+    createdBy: ownerId,
+    status: 'pending_announce',
+    awaitingPingFrom: ownerId,
+    awaitingPingUntil: now + PING_ASK_MS,
+    awaitingPingChannelId: String(thread.id),
     remindMinutes: defaultRemindMinutes(when.ms),
     remindAtStart: true,
     sentReminders: {},
     sourceThreadId: String(thread.id),
     sourceForumId: parentId ? String(parentId) : null,
-    createdAt: Date.now(),
+    createdAt: now,
   });
 
-  let gatherNote = '';
   if (gatherConfigured()) {
     const sync = await syncEventToGather(event);
     if (sync.ok) {
       updateEvent(event.id, {gatherEventId: sync.gatherEventId, gatherUrl: sync.gatherUrl});
       event.gatherEventId = sync.gatherEventId;
       event.gatherUrl = sync.gatherUrl;
-      const calUrl = await calendarUrlForDisplay(sync.gatherUrl);
-      gatherNote = calUrl ? `\nCalendar: ${calUrl}` : '';
     } else if (!sync.skipped) {
-      gatherNote = `\n_(Calendar sync failed: ${sync.error || 'unknown'})_`;
+      console.error('forum gather sync failed', event.id, sync.error);
     }
   }
 
-  let msg;
+  // Backfill has no live OP to answer — finalize immediately with body ping (if any).
+  if (!askIfUnparseable) {
+    const result = await finalizeEventAnnounce(client, event);
+    return result.ok ? 'imported' : 'error';
+  }
+
+  if (!ownerId || !(starterMessage?.reply || thread.send)) {
+    const result = await finalizeEventAnnounce(client, event);
+    return result.ok ? 'imported' : 'error';
+  }
+
   try {
-    msg = await thread.send({
-      content:
-        `📅 Added **${event.title}** to the community calendar for **${formatWhen(event.startAt)}**.` +
-        gatherNote +
-        `\nReact ✅ / ❌ to RSVP · \`#${event.id}\``,
-      allowedMentions: NO_PING_MENTIONS,
-    });
+    // Reply to the forum starter so Fluxer notifies the OP about the ping ask.
+    const askContent = buildPingAskContent(event);
+    let askMsg = null;
+    if (starterMessage?.reply) {
+      askMsg = await starterMessage.reply({
+        content: askContent,
+        allowedMentions: REPLY_NOTIFY_MENTIONS,
+        ping: true,
+      });
+    } else {
+      askMsg = await thread.send({
+        content: `<@${ownerId}> ${askContent}`,
+        allowedMentions: {parse: [], roles: [], users: [String(ownerId)], repliedUser: false},
+      });
+    }
+    if (askMsg?.id) {
+      updateEvent(event.id, {awaitingPingAskMessageId: String(askMsg.id)});
+    }
   } catch (err) {
-    console.error('forum event reply failed', err);
-    // Roll back only when the confirmation never posted. Keep the local event if
-    // Gather cancel fails so the calendar id is not orphaned and backfill won't
-    // create a duplicate for this thread.
+    console.error('forum ping ask failed', err);
     if (event.gatherEventId) {
       if (!gatherConfigured()) {
-        console.error('gather unavailable; keeping local event after forum reply fail', event.id);
+        console.error('gather unavailable; keeping local event after forum ask fail', event.id);
         return 'error';
       }
       try {
         await cancelGatherEvent(event.gatherEventId);
       } catch (cancelErr) {
-        console.error('gather cancel after forum reply fail', cancelErr);
+        console.error('gather cancel after forum ask fail', cancelErr);
         return 'error';
       }
     }
     removeEvent(event.id);
     return 'error';
-  }
-  try {
-    await seedRsvpReactions(msg);
-    updateEvent(event.id, {rsvpMessageId: msg?.id || null});
-  } catch (err) {
-    console.error('forum event rsvp seed failed', err);
-    // Confirmation already posted; keep the event so backfill stays linked.
   }
   return 'imported';
 }
@@ -210,6 +234,9 @@ export async function onThreadCreate(client, thread) {
   }
   const parentId = thread.parentId || thread.parent_id;
   if (!parentId || !watched.includes(String(parentId))) return;
+
+  const guildId = thread.guildId || thread.guild_id;
+  if (guildId && !eventsEnabledForGuild(guildId)) return;
 
   // Parent should be a forum
   const parent = await client.channels.fetch(parentId).catch(() => null);

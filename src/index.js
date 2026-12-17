@@ -20,6 +20,8 @@ import {finalizeRecordingSession} from './finishRecording.js';
 import {handleEventCommand} from './eventCommands.js';
 import {calendarUrlForDisplay, calendarUrlVerified, cancelGatherEvent, gatherConfigured, syncMeetingToGather} from './gather.js';
 import {onThreadCreate, backfillWatchedForums, watchedForumIds} from './forumEvents.js';
+import {eventsEnabledGlobally} from './eventSettings.js';
+import {handlePendingPingReply} from './eventPingAsk.js';
 
 const PREFIX = process.env.BOT_PREFIX || '!';
 const CMD = (process.env.COMMAND_NAME || 'meeting').toLowerCase();
@@ -220,7 +222,7 @@ client.on(Events.Ready, async () => {
   publishProfileBio().catch((err) => console.error('profile bio failed', err));
   calendarUrlVerified().catch((err) => console.error('calendar url verify failed', err));
   startScheduler(client);
-  if (watchedForumIds().length) {
+  if (eventsEnabledGlobally() && watchedForumIds().length) {
     setTimeout(() => {
       backfillWatchedForums(client)
         .then((s) => console.log('startup forum backfill', s))
@@ -230,12 +232,21 @@ client.on(Events.Ready, async () => {
 });
 
 client.on(Events.ThreadCreate, (thread) => {
+  if (!eventsEnabledGlobally()) return;
   onThreadCreate(client, thread).catch((err) => console.error('threadCreate handler', err));
 });
 
 client.on(Events.MessageCreate, async (message) => {
   try {
     if (message.author?.bot || !message.content) return;
+
+    // Pending role-ping confirm for event RSVP announce (before command parse).
+    try {
+      if (await handlePendingPingReply(client, message)) return;
+    } catch (err) {
+      console.error('pending ping reply failed', err);
+    }
+
     const parsed = parsePrefixCommand(message.content, PREFIX);
     if (!parsed) return;
 
