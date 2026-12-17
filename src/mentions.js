@@ -64,14 +64,6 @@ export const NO_PING_MENTIONS = Object.freeze({
   repliedUser: false,
 });
 
-/** Reply to the creator's message and notify them (Fluxer replied-user ping). */
-export const REPLY_NOTIFY_MENTIONS = Object.freeze({
-  parse: [],
-  roles: [],
-  users: [],
-  repliedUser: true,
-});
-
 export function announceChannelId(meeting) {
   return meeting.announceChannelId || meeting.channelId;
 }

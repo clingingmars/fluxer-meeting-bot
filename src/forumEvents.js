@@ -6,7 +6,7 @@ import {extractWhenFromText} from './extractWhen.js';
 import {parseForumMeta} from './eventOptions.js';
 import {addEvent, findEventByThread, listEvents, removeEvent, updateEvent} from './eventStore.js';
 import {cancelGatherEvent, syncEventToGather, gatherConfigured} from './gather.js';
-import {resolvePingRoles, NO_PING_MENTIONS, REPLY_NOTIFY_MENTIONS} from './mentions.js';
+import {resolvePingRoles, NO_PING_MENTIONS} from './mentions.js';
 import {isForumChannel, isThreadChannel} from './channelPost.js';
 import {channelBelongsToGuild} from './voiceChannels.js';
 import {eventsEnabledForGuild} from './eventSettings.js';
@@ -36,17 +36,13 @@ async function starterContent(thread) {
   const name = thread.name || thread.topic || 'Event';
   let body = '';
   let baseMs = null;
-  let starterMessage = null;
   try {
     if (thread.messages?.fetch) {
       const fetched = await thread.messages.fetch({limit: 5});
       const list = fetched?.values ? [...fetched.values()] : Array.isArray(fetched) ? fetched : [];
       list.sort((a, b) => Number(a.createdTimestamp || 0) - Number(b.createdTimestamp || 0));
-      if (list[0]) {
-        starterMessage = list[0];
-        if (list[0].content) body = String(list[0].content);
-        if (list[0].createdTimestamp != null) baseMs = Number(list[0].createdTimestamp);
-      }
+      if (list[0]?.content) body = String(list[0].content);
+      if (list[0]?.createdTimestamp != null) baseMs = Number(list[0].createdTimestamp);
     }
   } catch (err) {
     console.error('forum starter fetch failed', thread.id, err?.message || err);
@@ -54,7 +50,7 @@ async function starterContent(thread) {
   if (baseMs == null && thread.createdTimestamp != null) {
     baseMs = Number(thread.createdTimestamp);
   }
-  return {title: name, body, baseMs, starterMessage};
+  return {title: name, body, baseMs};
 }
 
 /**
@@ -76,25 +72,24 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     return 'error';
   }
 
-  const {title, body, baseMs, starterMessage} = await starterContent(thread);
+  const {title, body, baseMs} = await starterContent(thread);
   const when = extractWhenFromText(title, body, {baseMs});
   if (!when) {
-    if (askIfUnparseable && (starterMessage?.reply || thread.send)) {
+    if (askIfUnparseable && thread.send) {
+      const asked = listEvents().some(
+        (e) => String(e.sourceThreadId) === String(thread.id) && e.unparseableAsked,
+      );
+      // Track ask via a stub? Simpler: react/check last bot messages is hard.
+      // Use a side file flag on a phantom — skip if we already replied recently.
       try {
         const marker = findEventByThread(`ask:${thread.id}`);
         if (!marker) {
-          const unparseableContent =
-            'I could not find a clear date/time for a calendar event in this thread title or first message. ' +
-            'Include something like `Saturday 8pm` or `December 20 7 PM` and a manager can run `!event forums backfill`.';
-          if (starterMessage?.reply) {
-            await starterMessage.reply({
-              content: unparseableContent,
-              allowedMentions: REPLY_NOTIFY_MENTIONS,
-              ping: true,
-            });
-          } else {
-            await thread.send({content: unparseableContent, allowedMentions: NO_PING_MENTIONS});
-          }
+          await thread.send({
+            content:
+              'I could not find a clear date/time for a calendar event in this thread title or first message. ' +
+              'Include something like `Saturday 8pm` or `December 20 7 PM` and a manager can run `!event forums backfill`.',
+            allowedMentions: NO_PING_MENTIONS,
+          });
           addEvent({
             id: `ask-${newId()}`,
             sourceThreadId: `ask:${thread.id}`,
@@ -182,26 +177,16 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     return result.ok ? 'imported' : 'error';
   }
 
-  if (!ownerId || !(starterMessage?.reply || thread.send)) {
+  if (!ownerId || !thread.send) {
     const result = await finalizeEventAnnounce(client, event);
     return result.ok ? 'imported' : 'error';
   }
 
   try {
-    // Reply to the forum starter so Fluxer notifies the OP about the ping ask.
-    const askContent = buildPingAskContent(event);
-    if (starterMessage?.reply) {
-      await starterMessage.reply({
-        content: askContent,
-        allowedMentions: REPLY_NOTIFY_MENTIONS,
-        ping: true,
-      });
-    } else {
-      await thread.send({
-        content: `<@${ownerId}> ${askContent}`,
-        allowedMentions: {parse: [], roles: [], users: [String(ownerId)], repliedUser: false},
-      });
-    }
+    await thread.send({
+      content: `<@${ownerId}> ${buildPingAskContent(event)}`,
+      allowedMentions: {parse: [], roles: [], users: [String(ownerId)]},
+    });
   } catch (err) {
     console.error('forum ping ask failed', err);
     if (event.gatherEventId) {
