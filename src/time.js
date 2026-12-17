@@ -226,6 +226,33 @@ export function combineDateAndTime(dateParts, timeText, {baseMs} = {}) {
   return buildUtc(year, monthIndex, day, time.hour, time.minute);
 }
 
+/** Wall-calendar parts for an instant in TZ (year pinned — no roll). */
+export function wallDateParts(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return null;
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const parts = Object.fromEntries(
+    fmt.formatToParts(new Date(Number(ms))).filter((p) => p.type !== 'literal').map((p) => [p.type, p.value]),
+  );
+  return {
+    year: Number(parts.year),
+    monthIndex: Number(parts.month) - 1,
+    day: Number(parts.day),
+    yearExplicit: true,
+  };
+}
+
+/** Apply a clock fragment to an existing date instant (same wall day in TZ). */
+export function applyTimeToDateMs(dateMs, timeText, {baseMs} = {}) {
+  const parts = wallDateParts(dateMs);
+  if (!parts) return null;
+  return combineDateAndTime(parts, timeText, {baseMs: baseMs ?? dateMs});
+}
+
 function advanceToWeekday(base, want, {forceNextWeekIfSame = false} = {}) {
   const target = new Date(base);
   let add = (want - target.getDay() + 7) % 7;

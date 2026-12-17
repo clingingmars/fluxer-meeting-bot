@@ -7,7 +7,8 @@ import {
   NO_PING_MENTIONS,
   resolvePingRoles,
 } from './mentions.js';
-import {formatWhen, parseTimeFragment, parseWhen} from './time.js';
+import {extractWhenFromText} from './extractWhen.js';
+import {applyTimeToDateMs, formatWhen, parseTimeFragment, parseWhen} from './time.js';
 import {finalizeEventAnnounce} from './eventScheduler.js';
 import {calendarUrlForDisplay, gatherConfigured, syncEventToGather} from './gather.js';
 
@@ -101,12 +102,29 @@ function clearPings() {
 
 const PING_ONLY_RE = /^(none|skip|no|yes|y|ok|keep)$/i;
 
-function defaultRemindMinutesForAsk(startAt) {
-  const raw = (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,60,15')
-    .split(',')
-    .map(Number)
-    .filter(Boolean);
-  return raw.filter((mins) => startAt - mins * 60_000 > Date.now());
+/** Prefer custom alerts stored on the event; otherwise env defaults (re-filtered for startAt). */
+export function remindMinutesForAsk(event, startAt) {
+  const raw = Array.isArray(event?.remindMinutesOpt) && event.remindMinutesOpt.length
+    ? event.remindMinutesOpt
+    : (process.env.DEFAULT_REMIND_MINUTES || '10080,1440,720,60,15')
+        .split(',')
+        .map(Number)
+        .filter(Boolean);
+  return raw.filter((mins) => Number.isFinite(mins) && mins > 0 && startAt - mins * 60_000 > Date.now());
+}
+
+function hasExplicitClock(text) {
+  const s = String(text || '');
+  return (
+    /\b\d{1,2}\s*(am|pm)\b/i.test(s) ||
+    /\b\d{1,2}:\d{2}\b/.test(s) ||
+    /\b(noon|midnight)\b/i.test(s) ||
+    /\b\d{1,2}\s*-?ish\b/i.test(s)
+  );
+}
+
+function isFutureStart(ms) {
+  return ms != null && ms > Date.now() - 60_000;
 }
 
 /** Drop clock/date tokens so leftover can be tried as a role name. */
@@ -134,30 +152,85 @@ function scrubPingTokens(text) {
 }
 
 /**
- * Parse a when from free text (full reply, lines, or leftover after ping tokens).
+ * Try parseWhen / extractWhen, including trimming trailing role-like tokens.
+ * Prefers hits that include an explicit clock over date-only noon.
+ * @returns {number|null}
+ */
+function tryParseWhenCandidate(text, baseMs) {
+  const cleaned = scrubPingTokens(text);
+  if (!cleaned || PING_ONLY_RE.test(cleaned)) return null;
+
+  const candidates = [cleaned];
+  // "Saturday 8pm Raiders" → also try dropping trailing words until it parses.
+  const words = cleaned.split(/\s+/);
+  for (let n = words.length - 1; n >= 1; n--) {
+    candidates.push(words.slice(0, n).join(' '));
+  }
+
+  let bestDateOnly = null;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const extracted = extractWhenFromText(candidate, '', {baseMs});
+    if (extracted?.ms && isFutureStart(extracted.ms)) {
+      if (!extracted.uncertain && hasExplicitClock(candidate)) return extracted.ms;
+      if (!extracted.uncertain) return extracted.ms;
+      if (bestDateOnly == null) bestDateOnly = extracted.ms;
+      continue;
+    }
+    const ms = parseWhen(candidate.split(/\s+/), {baseMs});
+    if (!isFutureStart(ms)) continue;
+    if (hasExplicitClock(candidate)) return ms;
+    if (bestDateOnly == null) bestDateOnly = ms;
+  }
+  return bestDateOnly;
+}
+
+/**
+ * Parse a when from free text (full reply; role/ping tokens tolerated).
  * @returns {number|null}
  */
 export function parseWhenFromAskReply(text, {baseMs, preferDateMs} = {}) {
   const raw = String(text || '').trim();
   if (!raw || PING_ONLY_RE.test(raw)) return null;
+  const nowBase = baseMs != null ? baseMs : Date.now();
 
-  // Prefer anchoring bare clocks to an existing uncertain date ("8pm" → that day).
+  // Bare / leading clock on an uncertain date — pin to that wall day (not noon-as-base).
   if (preferDateMs) {
-    const timeOnly = scrubPingTokens(raw);
-    if (timeOnly && parseTimeFragment(timeOnly)) {
-      const ms = parseWhen(timeOnly.split(/\s+/), {baseMs: preferDateMs});
-      if (ms != null) return ms;
+    const scrubbed = scrubPingTokens(raw);
+    // Whole reply is (optional ping tokens +) a clock: "8pm", "8pm none", "10am Raiders"
+    const clockCandidate = scrubbed;
+    if (clockCandidate && parseTimeFragment(clockCandidate)) {
+      const ms = applyTimeToDateMs(preferDateMs, clockCandidate, {baseMs: preferDateMs});
+      if (isFutureStart(ms)) return ms;
+    }
+    // Leading clock + role: take first time-looking token(s)
+    const m = scrubbed.match(
+      /^((?:at\s+|around\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)?|(?:noon|midnight)|\d{1,2}\s*-?ish)\b/i,
+    );
+    if (m) {
+      const ms = applyTimeToDateMs(preferDateMs, m[1], {baseMs: preferDateMs});
+      if (isFutureStart(ms)) return ms;
     }
   }
 
-  const attempts = [raw, ...raw.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean)];
-  for (const attempt of attempts) {
-    const cleaned = scrubPingTokens(attempt);
-    if (!cleaned || PING_ONLY_RE.test(cleaned)) continue;
-    const ms = parseWhen(cleaned.split(/\s+/), {baseMs});
-    if (ms != null && ms > Date.now() - 60_000) return ms;
+  // Prefer the full reply (minus ping tokens) before comma/newline fragments.
+  const full = tryParseWhenCandidate(raw, nowBase);
+  if (full != null) return full;
+
+  // Only fall back to fragments if the full reply failed — prefer clock-bearing fragments.
+  const fragments = raw
+    .split(/\r?\n|,/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((s) => s !== raw);
+  let bestDateOnly = null;
+  for (const frag of fragments) {
+    const ms = tryParseWhenCandidate(frag, nowBase);
+    if (ms == null) continue;
+    if (hasExplicitClock(frag)) return ms;
+    if (bestDateOnly == null) bestDateOnly = ms;
   }
-  return null;
+  return bestDateOnly;
 }
 
 async function resolvePingFromText(guild, text) {
@@ -209,8 +282,9 @@ export async function resolvePingAskReply(guild, event, text) {
   let pingLabel = null;
 
   // --- when ---
+  // Use "now" so relative replies (tomorrow) match the reply day, not create day.
   const whenMs = parseWhenFromAskReply(raw, {
-    baseMs: event.createdAt || Date.now(),
+    baseMs: Date.now(),
     preferDateMs: uncertain && event.startAt ? event.startAt : null,
   });
 
@@ -218,7 +292,7 @@ export async function resolvePingAskReply(guild, event, text) {
     patch.startAt = whenMs;
     patch.awaitingWhen = false;
     patch.timeUncertain = false;
-    patch.remindMinutes = defaultRemindMinutesForAsk(whenMs);
+    patch.remindMinutes = remindMinutesForAsk(event, whenMs);
     patch.sentReminders = {};
     patch.sentStart = null;
     whenLabel = formatWhen(whenMs);

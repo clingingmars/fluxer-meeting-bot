@@ -500,6 +500,8 @@ export async function handleEventCommand(client, message, sub, rest) {
       awaitingPingUntil: now + PING_ASK_MS,
       awaitingPingChannelId: message.channelId,
       remindMinutes: when ? defaultRemindMinutes(when, opts) : [],
+      // Preserve custom alerts: until startAt is known, remindMinutes may be empty.
+      remindMinutesOpt: opts.remindMinutesOpt?.length ? opts.remindMinutesOpt : null,
       remindAtStart: opts.remindAtStartOpt == null ? true : !!opts.remindAtStartOpt,
       sentReminders: {},
       createdAt: now,

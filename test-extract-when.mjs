@@ -80,6 +80,12 @@ assert(dateOnlyDec?.uncertain === true, 'December 20 date-only should be uncerta
 
 assert(future?.uncertain !== true, 'Saturday 8pm should not be uncertain');
 
+const thisSatBare = extractWhenFromText('Hangout', 'this Saturday', {
+  baseMs: Date.parse('2026-12-01T12:00:00-05:00'),
+});
+assert(thisSatBare?.uncertain === true, 'this Saturday without clock should be uncertain');
+assertEt(thisSatBare?.ms, 2026, 12, 5, 12, 0, 'this Saturday noon');
+
 const lynchburg = extractWhenFromText(
   'Lynchburg 12/03 Meetup',
   'Meeting tonight at 7pm at the usual spot.',

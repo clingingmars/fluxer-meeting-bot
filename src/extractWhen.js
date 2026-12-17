@@ -191,6 +191,14 @@ export function extractWhenFromText(title, body = '', opts = {}) {
   scored.sort((a, b) => b.score - a.score);
   for (const row of scored) {
     if (row.onlyDate) continue; // date-only last resort after merge
+    // Relative weekday / today / tomorrow without a clock → noon assumed → ask to confirm.
+    const hasClock =
+      /\d{1,2}\s*(am|pm)\b/i.test(row.c) ||
+      /\d{1,2}:\d{2}/.test(row.c) ||
+      /^tonight\b/i.test(row.c.trim());
+    if (!hasClock && isRelativeDayPhrase(row.c)) {
+      return {...row.hit, uncertain: true};
+    }
     return row.hit;
   }
 
@@ -222,7 +230,11 @@ export function extractWhenFromText(title, body = '', opts = {}) {
       ? `${relativePhrase.trim()} ${timePhrase}`
       : relativePhrase;
     const hit = tryParse(withTime, parseOpts);
-    if (hit) return hit;
+    if (hit) {
+      const assumedNoon =
+        !hasOwnTime && !timePhrase && !/^tonight\b/i.test(relativePhrase.trim());
+      return assumedNoon ? {...hit, uncertain: true} : hit;
+    }
   }
 
   // Date-only noon fallback — mark uncertain so the bot can ask for a clock time.

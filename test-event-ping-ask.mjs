@@ -5,6 +5,7 @@ import {
   resolvePingAskReply,
   stripWhenTokens,
 } from './src/eventPingAsk.js';
+import {extractWhenFromText} from './src/extractWhen.js';
 import {formatWhen} from './src/time.js';
 
 function assert(cond, msg) {
@@ -64,8 +65,28 @@ assert(Math.abs(clockOnDate - Date.parse('2026-12-20T20:00:00-05:00')) < 60_000,
 assert(parseWhenFromAskReply('none') == null, 'bare none is not a when');
 assert(parseWhenFromAskReply('yes') == null, 'bare yes is not a when');
 
+const withRole = parseWhenFromAskReply('December 20 2026 8pm Raiders', {baseMs: Date.now()});
+assert(withRole != null, 'when + role name still parses when');
+assert(Math.abs(withRole - sat8) < 60_000, 'when + role matches plain when');
+
+const morningOnDate = parseWhenFromAskReply('10am', {
+  baseMs: Date.now(),
+  preferDateMs: preferDate,
+});
+assert(morningOnDate != null, '10am anchors to preferDateMs');
+assert(
+  Math.abs(morningOnDate - Date.parse('2026-12-20T10:00:00-05:00')) < 60_000,
+  '10am stays on Dec 20 (does not roll to next day from noon base)',
+);
+
 assert(stripWhenTokens('Saturday 8pm Raiders').toLowerCase().includes('raiders'), 'strip keeps role');
 assert(!/\d/.test(stripWhenTokens('Saturday 8pm')), 'strip removes clock from Saturday 8pm');
+
+// Relative weekday without clock is uncertain
+const thisSat = extractWhenFromText('Meetup', 'this Saturday', {
+  baseMs: Date.parse('2026-12-01T12:00:00-05:00'),
+});
+assert(thisSat?.uncertain === true, 'this Saturday without clock should be uncertain');
 
 // --- resolve replies ---
 const guildStub = null;
