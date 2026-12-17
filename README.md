@@ -18,7 +18,7 @@ Multi-guild: members of several bot communities see a combined view. Gate servic
 
 ### Events
 - `!event schedule <when> | title:… | desc:… | ping:Role1,Role2 | reminders:#ch | voice:#optional`
-- After schedule (and forum import), the bot **replies to the creator’s post** (Fluxer reply notify) asking whether to ping a role on the RSVP post (`yes` / role / `none`; 30 min timeout)
+- After schedule (and forum import), the bot **replies to the creator’s post** (Fluxer reply notify) asking whether to ping a role; the creator must **reply to that ask** (`yes` / role / `none`; 30 min timeout, or sooner if the event is about to start)
 - `!event edit` / `list` / `cancel` / `calendar` / `forums` / `forums backfill`
 - `!event off` / `on` / `status` — managers disable/enable events per community; `EVENTS_ENABLED=false` disables globally
 - Watched forums (`FORUM_EVENT_CHANNEL_IDS`): new threads → calendar event + RSVP after ping confirm

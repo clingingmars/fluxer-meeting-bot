@@ -187,6 +187,7 @@ export async function finalizeEventAnnounce(client, event) {
     awaitingPingFrom: null,
     awaitingPingUntil: null,
     awaitingPingChannelId: null,
+    awaitingPingAskMessageId: null,
     updatedAt: Date.now(),
   });
   const fresh = cleared || {...event, status: 'scheduled'};
@@ -219,7 +220,10 @@ export async function tickEvents(client) {
     if (event.status === 'pending_announce') {
       if (event.guildId && !eventsEnabledForGuild(event.guildId)) continue;
       const until = Number(event.awaitingPingUntil || 0);
-      if (until && now >= until) {
+      const startAt = Number(event.startAt || 0);
+      // Don't hold past start (or the last minute before it) or reminders/start get skipped.
+      const forceBeforeStart = startAt > 0 && now >= startAt - 60_000;
+      if ((until && now >= until) || forceBeforeStart) {
         try {
           await finalizeEventAnnounce(client, event);
         } catch (err) {

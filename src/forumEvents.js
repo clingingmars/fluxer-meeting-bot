@@ -190,17 +190,21 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
   try {
     // Reply to the forum starter so Fluxer notifies the OP about the ping ask.
     const askContent = buildPingAskContent(event);
+    let askMsg = null;
     if (starterMessage?.reply) {
-      await starterMessage.reply({
+      askMsg = await starterMessage.reply({
         content: askContent,
         allowedMentions: REPLY_NOTIFY_MENTIONS,
         ping: true,
       });
     } else {
-      await thread.send({
+      askMsg = await thread.send({
         content: `<@${ownerId}> ${askContent}`,
         allowedMentions: {parse: [], roles: [], users: [String(ownerId)], repliedUser: false},
       });
+    }
+    if (askMsg?.id) {
+      updateEvent(event.id, {awaitingPingAskMessageId: String(askMsg.id)});
     }
   } catch (err) {
     console.error('forum ping ask failed', err);

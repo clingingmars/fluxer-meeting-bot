@@ -25,18 +25,30 @@ export function buildPingAskContent(event) {
   if (suggested) {
     return (
       `Event \`#${event.id}\` **${event.title}** is ready. Before I post the RSVP announcement: ` +
-      `you suggested ping **${suggested}**. Reply \`yes\` to keep it, a role name/@mention to change it, ` +
+      `you suggested ping **${suggested}**. **Reply to this message** with \`yes\` to keep it, a role name/@mention to change it, ` +
       `or \`none\` / \`skip\` for no role ping. _(30 min)_`
     );
   }
   return (
     `Event \`#${event.id}\` **${event.title}** is ready. Before I post the RSVP announcement: ` +
-    `ping a role? Reply with a role name/@mention, or \`none\` / \`skip\`. _(30 min)_`
+    `ping a role? **Reply to this message** with a role name/@mention, or \`none\` / \`skip\`. _(30 min)_`
   );
+}
+
+function referencedAskMessageId(message) {
+  const ref =
+    message?.messageReference?.messageId ||
+    message?.messageReference?.message_id ||
+    message?.referencedMessage?.id ||
+    null;
+  return ref ? String(ref) : null;
 }
 
 export function findPendingPingEvent(message) {
   if (!message?.author?.id || !message.channelId) return null;
+  const askId = referencedAskMessageId(message);
+  // Only accept Fluxer replies to the bot's ping-ask message (not casual channel chat).
+  if (!askId) return null;
   const authorId = String(message.author.id);
   const channelId = String(message.channelId);
   return (
@@ -44,7 +56,8 @@ export function findPendingPingEvent(message) {
       (e) =>
         e.status === 'pending_announce' &&
         String(e.awaitingPingFrom || '') === authorId &&
-        String(e.awaitingPingChannelId || e.channelId || '') === channelId,
+        String(e.awaitingPingChannelId || e.channelId || '') === channelId &&
+        String(e.awaitingPingAskMessageId || '') === askId,
     ) || null
   );
 }

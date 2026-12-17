@@ -491,7 +491,7 @@ export async function handleEventCommand(client, message, sub, rest) {
     }
 
     // Reply to the schedule command so Fluxer notifies the creator about the ping ask.
-    await message.reply({
+    const askMsg = await message.reply({
       content:
         `Scheduled event \`#${event.id}\` **${event.title}** for **${formatWhen(event.startAt)}**.` +
         (opts.voiceChannelId ? ` Voice (location): <#${opts.voiceChannelId}>.` : '') +
@@ -500,6 +500,9 @@ export async function handleEventCommand(client, message, sub, rest) {
       allowedMentions: REPLY_NOTIFY_MENTIONS,
       ping: true,
     });
+    if (askMsg?.id) {
+      updateEvent(event.id, {awaitingPingAskMessageId: String(askMsg.id)});
+    }
     return;
   }
 
