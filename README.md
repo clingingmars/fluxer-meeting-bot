@@ -18,10 +18,12 @@ Multi-guild: members of several bot communities see a combined view. Gate servic
 
 ### Events
 - `!event schedule <when> | title:… | desc:… | ping:Role1,Role2 | reminders:#ch | voice:#optional`
+- After schedule (and forum import), the bot asks the creator whether to ping a role on the RSVP post (`yes` / role / `none`; 60s timeout)
 - `!event edit` / `list` / `cancel` / `calendar` / `forums` / `forums backfill`
-- Watched forums (`FORUM_EVENT_CHANNEL_IDS`): new threads → calendar event + reply with link
+- `!event off` / `on` / `status` — managers disable/enable events per community; `EVENTS_ENABLED=false` disables globally
+- Watched forums (`FORUM_EVENT_CHANNEL_IDS`): new threads → calendar event + RSVP after ping confirm
 - Startup + manual backfill of **future-dated** open threads only
-- RSVP via ✅ / ❌ on event announces (not meetings)
+- RSVP via ✅ / ❌ on event announces (not meetings); reminders / “event now” ping ✅ + original poster only
 
 ## Requirements
 
@@ -54,7 +56,8 @@ docker compose logs -f meeting-bot
 | `FLUXER_INSTANCE_URL` | Fluxer origin |
 | `FLUXER_BOT_TOKEN` | Bot token (or secret file) |
 | `TZ` | IANA timezone (default `America/New_York`) |
-| `MANAGER_ROLE_NAMES` | Who can edit/cancel / run backfill |
+| `MANAGER_ROLE_NAMES` | Who can edit/cancel / run backfill / `!event off|on` |
+| `EVENTS_ENABLED` | Global event subsystem kill switch (default on) |
 | `GATHER_BASE_URL` | Gather API (e.g. `http://172.17.0.1:8090`) |
 | `GATHER_PUBLIC_URL` | Authenticated calendar site (`https://calendar.vetusdominium.com`) |
 | `CALENDAR_BOT_GUILDS_FILE` | Optional path; bot publishes its guild IDs for the calendar gate |

@@ -5,12 +5,13 @@ import {ChannelType} from '@fluxerjs/core';
 import {extractWhenFromText} from './extractWhen.js';
 import {parseForumMeta} from './eventOptions.js';
 import {addEvent, findEventByThread, listEvents, removeEvent, updateEvent} from './eventStore.js';
-import {calendarUrlForDisplay, cancelGatherEvent, syncEventToGather, gatherConfigured} from './gather.js';
+import {cancelGatherEvent, syncEventToGather, gatherConfigured} from './gather.js';
 import {resolvePingRoles, NO_PING_MENTIONS} from './mentions.js';
 import {isForumChannel, isThreadChannel} from './channelPost.js';
-import {seedRsvpReactions} from './rsvp.js';
-import {formatWhen} from './time.js';
 import {channelBelongsToGuild} from './voiceChannels.js';
+import {eventsEnabledForGuild} from './eventSettings.js';
+import {buildPingAskContent, PING_ASK_MS} from './eventPingAsk.js';
+import {finalizeEventAnnounce} from './eventScheduler.js';
 
 function newId() {
   return randomBytes(3).toString('hex');
@@ -63,6 +64,11 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
   const parentId = thread.parentId || thread.parent_id;
   const watched = watchedForumIds();
   if (watched.length && parentId && !watched.includes(String(parentId))) {
+    return 'error';
+  }
+
+  const guildIdEarly = thread.guildId || thread.guild_id;
+  if (guildIdEarly && !eventsEnabledForGuild(guildIdEarly)) {
     return 'error';
   }
 
@@ -125,6 +131,8 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     .filter(Boolean)
     .join('\n\n');
 
+  const ownerId = thread.ownerId || thread.owner_id || null;
+  const now = Date.now();
   const event = addEvent({
     id: newId(),
     title: String(title).slice(0, 200),
@@ -139,65 +147,62 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     pingEveryone: !!ping.pingEveryone,
     pingHere: !!ping.pingHere,
     pingUserIds: ping.pingUserIds || [],
-    createdBy: thread.ownerId || thread.owner_id || null,
-    status: 'scheduled',
+    createdBy: ownerId,
+    status: 'pending_announce',
+    awaitingPingFrom: ownerId,
+    awaitingPingUntil: now + PING_ASK_MS,
+    awaitingPingChannelId: String(thread.id),
     remindMinutes: defaultRemindMinutes(when.ms),
     remindAtStart: true,
     sentReminders: {},
     sourceThreadId: String(thread.id),
     sourceForumId: parentId ? String(parentId) : null,
-    createdAt: Date.now(),
+    createdAt: now,
   });
 
-  let gatherNote = '';
   if (gatherConfigured()) {
     const sync = await syncEventToGather(event);
     if (sync.ok) {
       updateEvent(event.id, {gatherEventId: sync.gatherEventId, gatherUrl: sync.gatherUrl});
       event.gatherEventId = sync.gatherEventId;
       event.gatherUrl = sync.gatherUrl;
-      const calUrl = await calendarUrlForDisplay(sync.gatherUrl);
-      gatherNote = calUrl ? `\nCalendar: ${calUrl}` : '';
     } else if (!sync.skipped) {
-      gatherNote = `\n_(Calendar sync failed: ${sync.error || 'unknown'})_`;
+      console.error('forum gather sync failed', event.id, sync.error);
     }
   }
 
-  let msg;
+  // Backfill has no live OP to answer — finalize immediately with body ping (if any).
+  if (!askIfUnparseable) {
+    const result = await finalizeEventAnnounce(client, event);
+    return result.ok ? 'imported' : 'error';
+  }
+
+  if (!ownerId || !thread.send) {
+    const result = await finalizeEventAnnounce(client, event);
+    return result.ok ? 'imported' : 'error';
+  }
+
   try {
-    msg = await thread.send({
-      content:
-        `📅 Added **${event.title}** to the community calendar for **${formatWhen(event.startAt)}**.` +
-        gatherNote +
-        `\nReact ✅ / ❌ to RSVP · \`#${event.id}\``,
-      allowedMentions: NO_PING_MENTIONS,
+    await thread.send({
+      content: `<@${ownerId}> ${buildPingAskContent(event)}`,
+      allowedMentions: {parse: [], roles: [], users: [String(ownerId)]},
     });
   } catch (err) {
-    console.error('forum event reply failed', err);
-    // Roll back only when the confirmation never posted. Keep the local event if
-    // Gather cancel fails so the calendar id is not orphaned and backfill won't
-    // create a duplicate for this thread.
+    console.error('forum ping ask failed', err);
     if (event.gatherEventId) {
       if (!gatherConfigured()) {
-        console.error('gather unavailable; keeping local event after forum reply fail', event.id);
+        console.error('gather unavailable; keeping local event after forum ask fail', event.id);
         return 'error';
       }
       try {
         await cancelGatherEvent(event.gatherEventId);
       } catch (cancelErr) {
-        console.error('gather cancel after forum reply fail', cancelErr);
+        console.error('gather cancel after forum ask fail', cancelErr);
         return 'error';
       }
     }
     removeEvent(event.id);
     return 'error';
-  }
-  try {
-    await seedRsvpReactions(msg);
-    updateEvent(event.id, {rsvpMessageId: msg?.id || null});
-  } catch (err) {
-    console.error('forum event rsvp seed failed', err);
-    // Confirmation already posted; keep the event so backfill stays linked.
   }
   return 'imported';
 }
@@ -210,6 +215,9 @@ export async function onThreadCreate(client, thread) {
   }
   const parentId = thread.parentId || thread.parent_id;
   if (!parentId || !watched.includes(String(parentId))) return;
+
+  const guildId = thread.guildId || thread.guild_id;
+  if (guildId && !eventsEnabledForGuild(guildId)) return;
 
   // Parent should be a forum
   const parent = await client.channels.fetch(parentId).catch(() => null);
