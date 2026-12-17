@@ -4,12 +4,13 @@ import {randomBytes} from 'node:crypto';
 import {ChannelType} from '@fluxerjs/core';
 import {extractWhenFromText} from './extractWhen.js';
 import {parseForumMeta} from './eventOptions.js';
-import {addEvent, findEventByThread, listEvents, updateEvent} from './eventStore.js';
-import {calendarUrlForDisplay, syncEventToGather, gatherConfigured} from './gather.js';
+import {addEvent, findEventByThread, listEvents, removeEvent, updateEvent} from './eventStore.js';
+import {calendarUrlForDisplay, cancelGatherEvent, syncEventToGather, gatherConfigured} from './gather.js';
 import {resolvePingRoles, NO_PING_MENTIONS} from './mentions.js';
 import {isForumChannel, isThreadChannel} from './channelPost.js';
 import {seedRsvpReactions} from './rsvp.js';
 import {formatWhen} from './time.js';
+import {channelBelongsToGuild} from './voiceChannels.js';
 
 function newId() {
   return randomBytes(3).toString('hex');
@@ -162,19 +163,41 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     }
   }
 
+  let msg;
   try {
-    const msg = await thread.send({
+    msg = await thread.send({
       content:
         `📅 Added **${event.title}** to the community calendar for **${formatWhen(event.startAt)}**.` +
         gatherNote +
         `\nReact ✅ / ❌ to RSVP · \`#${event.id}\``,
       allowedMentions: NO_PING_MENTIONS,
     });
+  } catch (err) {
+    console.error('forum event reply failed', err);
+    // Roll back only when the confirmation never posted. Keep the local event if
+    // Gather cancel fails so the calendar id is not orphaned and backfill won't
+    // create a duplicate for this thread.
+    if (event.gatherEventId) {
+      if (!gatherConfigured()) {
+        console.error('gather unavailable; keeping local event after forum reply fail', event.id);
+        return 'error';
+      }
+      try {
+        await cancelGatherEvent(event.gatherEventId);
+      } catch (cancelErr) {
+        console.error('gather cancel after forum reply fail', cancelErr);
+        return 'error';
+      }
+    }
+    removeEvent(event.id);
+    return 'error';
+  }
+  try {
     await seedRsvpReactions(msg);
     updateEvent(event.id, {rsvpMessageId: msg?.id || null});
   } catch (err) {
-    console.error('forum event reply failed', err);
-    return 'error';
+    console.error('forum event rsvp seed failed', err);
+    // Confirmation already posted; keep the event so backfill stays linked.
   }
   return 'imported';
 }
@@ -198,9 +221,9 @@ export async function onThreadCreate(client, thread) {
   console.log('forum thread import', thread.id, result);
 }
 
-export async function backfillWatchedForums(client) {
+export async function backfillWatchedForums(client, {guildId = null} = {}) {
   const watched = watchedForumIds();
-  const summary = {imported: 0, past: 0, unparseable: 0, already: 0, error: 0, forums: watched.length};
+  const summary = {imported: 0, past: 0, unparseable: 0, already: 0, error: 0, forums: 0, skippedOtherGuild: 0};
   if (!watched.length) return summary;
 
   for (const forumId of watched) {
@@ -209,6 +232,11 @@ export async function backfillWatchedForums(client) {
       summary.error += 1;
       continue;
     }
+    if (guildId && !channelBelongsToGuild(forum, guildId)) {
+      summary.skippedOtherGuild += 1;
+      continue;
+    }
+    summary.forums += 1;
     let threads = [];
     try {
       if (forum.threads?.fetchActive) {

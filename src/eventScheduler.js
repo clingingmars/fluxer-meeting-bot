@@ -140,9 +140,10 @@ export async function tickEvents(client) {
       if (now > startAt) continue;
       try {
         await sendReminder(client, event, minutes);
-        updateEvent(event.id, {
-          sentReminders: {...(event.sentReminders || {}), [key]: now},
-        });
+        // Update the in-memory object so a later offset in this same tick
+        // does not rebuild sentReminders from a stale snapshot.
+        event.sentReminders = {...(event.sentReminders || {}), [key]: now};
+        updateEvent(event.id, {sentReminders: event.sentReminders});
       } catch (err) {
         console.error('event reminder failed', event.id, err);
       }
