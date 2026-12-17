@@ -9,7 +9,7 @@ import {
 } from './mentions.js';
 import {finalizeEventAnnounce} from './eventScheduler.js';
 
-export const PING_ASK_MS = 60_000;
+export const PING_ASK_MS = 30 * 60_000;
 
 export function hasSuggestedPing(event) {
   return Boolean(
@@ -26,12 +26,12 @@ export function buildPingAskContent(event) {
     return (
       `Event \`#${event.id}\` **${event.title}** is ready. Before I post the RSVP announcement: ` +
       `you suggested ping **${suggested}**. Reply \`yes\` to keep it, a role name/@mention to change it, ` +
-      `or \`none\` / \`skip\` for no role ping. _(60s)_`
+      `or \`none\` / \`skip\` for no role ping. _(30 min)_`
     );
   }
   return (
     `Event \`#${event.id}\` **${event.title}** is ready. Before I post the RSVP announcement: ` +
-    `ping a role? Reply with a role name/@mention, or \`none\` / \`skip\`. _(60s)_`
+    `ping a role? Reply with a role name/@mention, or \`none\` / \`skip\`. _(30 min)_`
   );
 }
 
