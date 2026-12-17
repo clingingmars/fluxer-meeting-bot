@@ -258,7 +258,8 @@ export async function createGatherEvent({title, startAt, endAt, description, gui
     status: 'published',
     start_datetime: toIso(startAt),
     end_datetime: toIso(endFromStart(startAt, endAt)),
-    description: withGuildTag(description == null || description === '' ? 'Meeting' : description, guildId),
+    // Empty calendar-event descriptions stay empty (plus guild tag); meetings pass "Meeting" explicitly.
+    description: withGuildTag(description == null ? '' : description, guildId),
   };
   const record = await api('POST', '/api/collections/events/records', {form});
   return {

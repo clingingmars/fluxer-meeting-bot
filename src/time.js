@@ -191,7 +191,7 @@ export function parseDateOnly(text, {baseMs} = {}) {
     let year = yearExplicit ? Number(m[4]) : base.getFullYear();
     if (month == null || day < 1 || day > 31) return null;
     year = chooseYear(base, year, month, day, 12, 0, yearExplicit);
-    return {year, monthIndex: month, day};
+    return {year, monthIndex: month, day, yearExplicit};
   }
 
   // Numeric M/D[/YY]
@@ -208,7 +208,7 @@ export function parseDateOnly(text, {baseMs} = {}) {
     if (yearExplicit && year < 100) year += 2000;
     if (month < 0 || month > 11 || day < 1 || day > 31) return null;
     year = chooseYear(base, year, month, day, 12, 0, yearExplicit);
-    return {year, monthIndex: month, day};
+    return {year, monthIndex: month, day, yearExplicit};
   }
 
   return null;
@@ -220,10 +220,9 @@ export function combineDateAndTime(dateParts, timeText, {baseMs} = {}) {
   const time = timeText ? parseTimeFragment(timeText) : {hour: 12, minute: 0};
   if (!time) return null;
   const base = wallAt(baseMs);
-  let {year, monthIndex, day} = dateParts;
-  year = chooseYear(base, year, monthIndex, day, time.hour, time.minute, true);
-  // chooseYear with yearExplicit true keeps year — but dateParts year already chose.
-  // Re-run choose only if the combined clock makes it past relative to base and year wasn't from explicit YYYY.
+  let {year, monthIndex, day, yearExplicit = false} = dateParts;
+  // Re-evaluate the year against the real clock unless YYYY was explicit.
+  year = chooseYear(base, year, monthIndex, day, time.hour, time.minute, yearExplicit);
   return buildUtc(year, monthIndex, day, time.hour, time.minute);
 }
 

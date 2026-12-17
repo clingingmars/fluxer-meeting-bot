@@ -23,7 +23,16 @@ import {
 import {announceEventScheduled} from './eventScheduler.js';
 import {seedRsvpReactions} from './rsvp.js';
 import {backfillWatchedForums, watchedForumIds} from './forumEvents.js';
-import {isGuildVoiceOrStageChannel} from './voiceChannels.js';
+import {channelBelongsToGuild, isGuildVoiceOrStageChannel} from './voiceChannels.js';
+
+async function requireGuildChannel(client, channelId, guildId, label) {
+  if (!channelId) return {ok: true, id: null};
+  const ch = await client.channels.fetch(channelId).catch(() => null);
+  if (!channelBelongsToGuild(ch, guildId)) {
+    return {ok: false, error: `\`${label}:\` must be a channel in this community.`};
+  }
+  return {ok: true, id: String(channelId)};
+}
 
 const PREFIX = process.env.BOT_PREFIX || '!';
 
@@ -90,13 +99,13 @@ export async function handleEventCommand(client, message, sub, rest) {
         await message.reply('Only a manager can run forum backfill.');
         return;
       }
-      await message.reply('Scanning watched forums for future events…');
-      const summary = await backfillWatchedForums(client);
+      await message.reply('Scanning this community’s watched forums for future events…');
+      const summary = await backfillWatchedForums(client, {guildId: message.guildId});
       await message.reply({
         content:
           `Backfill done — imported **${summary.imported}**, already linked **${summary.already}**, ` +
           `past **${summary.past}**, unparseable **${summary.unparseable}**, errors **${summary.error}** ` +
-          `(${summary.forums} forum(s)).`,
+          `(${summary.forums} forum(s) in this community).`,
         allowedMentions: NO_PING_MENTIONS,
       });
       return;
@@ -111,9 +120,13 @@ export async function handleEventCommand(client, message, sub, rest) {
   }
 
   if (sub === 'list') {
+    if (!message.guildId) {
+      await message.reply('List events inside a community channel.');
+      return;
+    }
     const rows = listEvents()
       .filter((e) => ['scheduled', 'notified'].includes(e.status) && e.startAt > Date.now() - 60_000)
-      .filter((e) => !message.guildId || e.guildId === message.guildId)
+      .filter((e) => e.guildId === message.guildId)
       .filter((e) => !String(e.id).startsWith('ask-') && !String(e.sourceThreadId || '').startsWith('ask:'))
       .sort((a, b) => a.startAt - b.startAt)
       .slice(0, 15);
@@ -180,7 +193,11 @@ export async function handleEventCommand(client, message, sub, rest) {
       await message.reply(`No editable event \`#${id}\`.`);
       return;
     }
-    const guild = await client.guilds.fetch(message.guildId).catch(() => null);
+    if (existing.guildId && existing.guildId !== message.guildId) {
+      await message.reply('That event belongs to a different community.');
+      return;
+    }
+    const guild = await client.guilds.fetch(existing.guildId || message.guildId).catch(() => null);
     if (!(await canManageMeeting(guild, message.author.id, existing))) {
       await message.reply('Only the event creator or a manager can edit this event.');
       return;
@@ -224,6 +241,16 @@ export async function handleEventCommand(client, message, sub, rest) {
         voiceId = await resolveChannelRef(guild, {name: opts.voiceChannelName});
       }
       if (voiceId) {
+        const check = await requireGuildChannel(client, voiceId, message.guildId, 'voice');
+        if (!check.ok) {
+          await message.reply(check.error);
+          return;
+        }
+        const voiceCh = await client.channels.fetch(voiceId).catch(() => null);
+        if (!isGuildVoiceOrStageChannel(voiceCh, message.guildId)) {
+          await message.reply('`voice:` must be a voice or stage channel in this community.');
+          return;
+        }
         patch.voiceChannelId = voiceId;
         changed.push(`voice: <#${voiceId}>`);
       }
@@ -234,6 +261,11 @@ export async function handleEventCommand(client, message, sub, rest) {
         announceId = await resolveChannelRef(guild, {name: opts.announceChannelName});
       }
       if (announceId) {
+        const check = await requireGuildChannel(client, announceId, message.guildId, 'reminders');
+        if (!check.ok) {
+          await message.reply(check.error);
+          return;
+        }
         patch.announceChannelId = announceId;
         changed.push(`reminders: <#${announceId}>`);
       }
@@ -335,6 +367,14 @@ export async function handleEventCommand(client, message, sub, rest) {
       await message.reply(`Could not find reminders channel **#${opts.announceChannelName}**.`);
       return;
     }
+    const announceId = opts.announceChannelId || message.channelId;
+    {
+      const check = await requireGuildChannel(client, announceId, message.guildId, 'reminders');
+      if (!check.ok) {
+        await message.reply(check.error);
+        return;
+      }
+    }
     const resolved = await resolvePingRoles(guild, opts);
     if (resolved.missing.length) {
       await message.reply(
@@ -342,7 +382,6 @@ export async function handleEventCommand(client, message, sub, rest) {
       );
       return;
     }
-    const announceId = opts.announceChannelId || message.channelId;
     const event = addEvent({
       id: newId(),
       title: opts.title,

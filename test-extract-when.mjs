@@ -105,6 +105,22 @@ assert(youngReps == null, 'month-only title should stay null');
 const syn = extractWhenFromText('Meetup 12/5 12pm', '', {baseMs: Date.parse('2026-12-01T12:00:00-05:00')});
 assertEt(syn?.ms, 2026, 12, 5, 12, 0, 'synthetic 12/5 12pm');
 
+// Date without year past the base wall clock must roll forward (combineDateAndTime).
+const yearRoll = extractWhenFromText(
+  'New Year Party',
+  'January 2 at 8pm',
+  {baseMs: Date.parse('2026-12-17T12:00:00-05:00')},
+);
+assertEt(yearRoll?.ms, 2027, 1, 2, 20, 0, 'Jan 2 without year rolls to next year');
+
+// Explicit year must not roll even if that date is already past.
+const yearPinned = extractWhenFromText(
+  'Past pinned',
+  'January 2 2026 at 8pm',
+  {baseMs: Date.parse('2026-12-17T12:00:00-05:00')},
+);
+assertEt(yearPinned?.ms, 2026, 1, 2, 20, 0, 'explicit year 2026 stays past');
+
 // time.js helpers used by plan
 assert(parseWhen('December the 12th starting at 4 pm'.split(/\s+/), {baseMs: smokeBase}) != null, 'parseWhen December the 12th');
 assert(parseWhen('6:30-7pm'.split(/\s+/)) != null, 'parseWhen range');
