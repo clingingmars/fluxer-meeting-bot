@@ -163,28 +163,41 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     }
   }
 
+  let msg;
   try {
-    const msg = await thread.send({
+    msg = await thread.send({
       content:
         `📅 Added **${event.title}** to the community calendar for **${formatWhen(event.startAt)}**.` +
         gatherNote +
         `\nReact ✅ / ❌ to RSVP · \`#${event.id}\``,
       allowedMentions: NO_PING_MENTIONS,
     });
-    await seedRsvpReactions(msg);
-    updateEvent(event.id, {rsvpMessageId: msg?.id || null});
   } catch (err) {
     console.error('forum event reply failed', err);
-    // Do not leave a silent local/Gather event that blocks later backfills.
+    // Roll back only when the confirmation never posted. Keep the local event if
+    // Gather cancel fails so the calendar id is not orphaned and backfill won't
+    // create a duplicate for this thread.
     if (event.gatherEventId) {
+      if (!gatherConfigured()) {
+        console.error('gather unavailable; keeping local event after forum reply fail', event.id);
+        return 'error';
+      }
       try {
         await cancelGatherEvent(event.gatherEventId);
       } catch (cancelErr) {
         console.error('gather cancel after forum reply fail', cancelErr);
+        return 'error';
       }
     }
     removeEvent(event.id);
     return 'error';
+  }
+  try {
+    await seedRsvpReactions(msg);
+    updateEvent(event.id, {rsvpMessageId: msg?.id || null});
+  } catch (err) {
+    console.error('forum event rsvp seed failed', err);
+    // Confirmation already posted; keep the event so backfill stays linked.
   }
   return 'imported';
 }
