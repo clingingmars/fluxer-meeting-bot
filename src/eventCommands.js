@@ -7,6 +7,7 @@ import {formatWhen, parseWhen} from './time.js';
 import {
   formatPingLabelsSafe,
   NO_PING_MENTIONS,
+  REPLY_NOTIFY_MENTIONS,
   resolveChannelRef,
   resolvePingRoles,
 } from './mentions.js';
@@ -489,13 +490,15 @@ export async function handleEventCommand(client, message, sub, rest) {
       }
     }
 
+    // Reply to the schedule command so Fluxer notifies the creator about the ping ask.
     await message.reply({
       content:
         `Scheduled event \`#${event.id}\` **${event.title}** for **${formatWhen(event.startAt)}**.` +
         (opts.voiceChannelId ? ` Voice (location): <#${opts.voiceChannelId}>.` : '') +
         gatherNote +
         `\n\n${buildPingAskContent(event)}`,
-      allowedMentions: NO_PING_MENTIONS,
+      allowedMentions: REPLY_NOTIFY_MENTIONS,
+      ping: true,
     });
     return;
   }
