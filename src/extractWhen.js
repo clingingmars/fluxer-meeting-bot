@@ -145,7 +145,8 @@ function findDateAndTime(candidates, body, opts) {
  * @param {string} title
  * @param {string} [body]
  * @param {{baseMs?: number}} [opts]
- * @returns {{ms: number, matched: string}|null}
+ * @returns {{ms: number, matched: string, uncertain?: boolean}|null}
+ *   `uncertain` is set when only a date was found (noon default) — callers may ask to confirm time.
  */
 export function extractWhenFromText(title, body = '', opts = {}) {
   const parseOpts = {baseMs: opts.baseMs};
@@ -190,6 +191,14 @@ export function extractWhenFromText(title, body = '', opts = {}) {
   scored.sort((a, b) => b.score - a.score);
   for (const row of scored) {
     if (row.onlyDate) continue; // date-only last resort after merge
+    // Relative weekday / today / tomorrow without a clock → noon assumed → ask to confirm.
+    const hasClock =
+      /\d{1,2}\s*(am|pm)\b/i.test(row.c) ||
+      /\d{1,2}:\d{2}/.test(row.c) ||
+      /^tonight\b/i.test(row.c.trim());
+    if (!hasClock && isRelativeDayPhrase(row.c)) {
+      return {...row.hit, uncertain: true};
+    }
     return row.hit;
   }
 
@@ -207,6 +216,7 @@ export function extractWhenFromText(title, body = '', opts = {}) {
       return {
         ms,
         matched: clock ? `${datePhrase} ${clock}` : datePhrase,
+        ...(clock ? {} : {uncertain: true}),
       };
     }
   }
@@ -220,16 +230,20 @@ export function extractWhenFromText(title, body = '', opts = {}) {
       ? `${relativePhrase.trim()} ${timePhrase}`
       : relativePhrase;
     const hit = tryParse(withTime, parseOpts);
-    if (hit) return hit;
+    if (hit) {
+      const assumedNoon =
+        !hasOwnTime && !timePhrase && !/^tonight\b/i.test(relativePhrase.trim());
+      return assumedNoon ? {...hit, uncertain: true} : hit;
+    }
   }
 
-  // Date-only noon fallback
+  // Date-only noon fallback — mark uncertain so the bot can ask for a clock time.
   for (const row of scored) {
-    if (row.onlyDate) return row.hit;
+    if (row.onlyDate) return {...row.hit, uncertain: true};
   }
   if (dateParts) {
     const ms = combineDateAndTime(dateParts, null, parseOpts);
-    if (ms != null) return {ms, matched: datePhrase};
+    if (ms != null) return {ms, matched: datePhrase, uncertain: true};
   }
 
   // Last resort: phrases from truncated body blob

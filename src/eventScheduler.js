@@ -1,6 +1,6 @@
 /** Reminders for calendar events (never recording / autostart). */
 
-import {listEvents, updateEvent} from './eventStore.js';
+import {listEvents, removeEvent, updateEvent} from './eventStore.js';
 import {formatWhen} from './time.js';
 import {formatPings, NO_PING_MENTIONS} from './mentions.js';
 import {postToAnnounceChannel} from './channelPost.js';
@@ -188,9 +188,11 @@ export async function finalizeEventAnnounce(client, event) {
     awaitingPingUntil: null,
     awaitingPingChannelId: null,
     awaitingPingAskMessageId: null,
+    awaitingWhen: false,
+    timeUncertain: false,
     updatedAt: Date.now(),
   });
-  const fresh = cleared || {...event, status: 'scheduled'};
+  const fresh = cleared || {...event, status: 'scheduled', awaitingWhen: false, timeUncertain: false};
 
   const isForum = Boolean(fresh.sourceThreadId) && !String(fresh.sourceThreadId).startsWith('ask:');
   let result;
@@ -225,7 +227,13 @@ export async function tickEvents(client) {
       const forceBeforeStart = startAt > 0 && now >= startAt - 60_000;
       if ((until && now >= until) || forceBeforeStart) {
         try {
-          await finalizeEventAnnounce(client, event);
+          // Never announce without a start time — drop the pending event instead.
+          if (!startAt || event.awaitingWhen) {
+            removeEvent(event.id);
+            console.log('pending announce abandoned (no when)', event.id);
+          } else {
+            await finalizeEventAnnounce(client, event);
+          }
         } catch (err) {
           console.error('pending announce timeout failed', event.id, err);
         }
