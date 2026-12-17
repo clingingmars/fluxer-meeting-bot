@@ -78,7 +78,43 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
 
   const {title, body, baseMs, starterMessage} = await starterContent(thread);
   const when = extractWhenFromText(title, body, {baseMs});
-  if (!when) {
+
+  // Backfill skips threads with no parseable when (no live OP to answer).
+  if (!when && !askIfUnparseable) return 'unparseable';
+  if (when && when.ms <= Date.now()) return 'past';
+
+  const meta = parseForumMeta(body);
+  const guildId = thread.guildId || thread.guild_id;
+  let ping = {
+    pingRoleIds: [],
+    pingLabels: [],
+    pingEveryone: false,
+    pingHere: false,
+    pingUserIds: [],
+  };
+  if (guildId && meta.pingRoleNames.length) {
+    const guild = await client.guilds.fetch(guildId).catch(() => null);
+    if (guild) {
+      const resolved = await resolvePingRoles(guild, {pingRoleNames: meta.pingRoleNames});
+      ping = resolved;
+    }
+  }
+
+  const instance = (process.env.FLUXER_INSTANCE_URL || '').replace(/\/$/, '');
+  const threadLink = instance && guildId
+    ? `${instance}/channels/${guildId}/${thread.id}`
+    : '';
+  const description = [meta.description, threadLink ? `Fluxer thread: ${threadLink}` : '']
+    .filter(Boolean)
+    .join('\n\n');
+
+  const ownerId = thread.ownerId || thread.owner_id || null;
+  const now = Date.now();
+  const awaitingWhen = !when;
+  const timeUncertain = Boolean(when?.uncertain);
+
+  // Unparseable + no one to ask → leave a one-shot stub (legacy) and bail.
+  if (awaitingWhen && (!askIfUnparseable || !ownerId || !(starterMessage?.reply || thread.send))) {
     if (askIfUnparseable && (starterMessage?.reply || thread.send)) {
       try {
         const marker = findEventByThread(`ask:${thread.id}`);
@@ -109,40 +145,14 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     }
     return 'unparseable';
   }
-  if (when.ms <= Date.now()) return 'past';
 
-  const meta = parseForumMeta(body);
-  const guildId = thread.guildId || thread.guild_id;
-  let ping = {
-    pingRoleIds: [],
-    pingLabels: [],
-    pingEveryone: false,
-    pingHere: false,
-    pingUserIds: [],
-  };
-  if (guildId && meta.pingRoleNames.length) {
-    const guild = await client.guilds.fetch(guildId).catch(() => null);
-    if (guild) {
-      const resolved = await resolvePingRoles(guild, {pingRoleNames: meta.pingRoleNames});
-      ping = resolved;
-    }
-  }
-
-  const instance = (process.env.FLUXER_INSTANCE_URL || '').replace(/\/$/, '');
-  const threadLink = instance && guildId
-    ? `${instance}/channels/${guildId}/${thread.id}`
-    : '';
-  const description = [meta.description, threadLink ? `Fluxer thread: ${threadLink}` : '']
-    .filter(Boolean)
-    .join('\n\n');
-
-  const ownerId = thread.ownerId || thread.owner_id || null;
-  const now = Date.now();
   const event = addEvent({
     id: newId(),
     title: String(title).slice(0, 200),
     description,
-    startAt: when.ms,
+    startAt: when ? when.ms : null,
+    awaitingWhen,
+    timeUncertain,
     guildId,
     channelId: String(thread.id),
     announceChannelId: String(thread.id),
@@ -157,7 +167,7 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     awaitingPingFrom: ownerId,
     awaitingPingUntil: now + PING_ASK_MS,
     awaitingPingChannelId: String(thread.id),
-    remindMinutes: defaultRemindMinutes(when.ms),
+    remindMinutes: when ? defaultRemindMinutes(when.ms) : [],
     remindAtStart: true,
     sentReminders: {},
     sourceThreadId: String(thread.id),
@@ -165,7 +175,8 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
     createdAt: now,
   });
 
-  if (gatherConfigured()) {
+  // Gather needs a start time — wait until the OP confirms when if missing/uncertain is OK with noon.
+  if (gatherConfigured() && event.startAt && !awaitingWhen) {
     const sync = await syncEventToGather(event);
     if (sync.ok) {
       updateEvent(event.id, {gatherEventId: sync.gatherEventId, gatherUrl: sync.gatherUrl});
@@ -177,18 +188,23 @@ export async function importForumThread(client, thread, {askIfUnparseable = true
   }
 
   // Backfill has no live OP to answer — finalize immediately with body ping (if any).
+  // (Uncertain noon is accepted for backfill; unparseable already returned above.)
   if (!askIfUnparseable) {
     const result = await finalizeEventAnnounce(client, event);
     return result.ok ? 'imported' : 'error';
   }
 
   if (!ownerId || !(starterMessage?.reply || thread.send)) {
+    if (awaitingWhen) {
+      removeEvent(event.id);
+      return 'unparseable';
+    }
     const result = await finalizeEventAnnounce(client, event);
     return result.ok ? 'imported' : 'error';
   }
 
   try {
-    // Reply to the forum starter so Fluxer notifies the OP about the ping ask.
+    // Reply to the forum starter so Fluxer notifies the OP about the when/ping ask.
     const askContent = buildPingAskContent(event);
     let askMsg = null;
     if (starterMessage?.reply) {

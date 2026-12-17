@@ -145,7 +145,8 @@ function findDateAndTime(candidates, body, opts) {
  * @param {string} title
  * @param {string} [body]
  * @param {{baseMs?: number}} [opts]
- * @returns {{ms: number, matched: string}|null}
+ * @returns {{ms: number, matched: string, uncertain?: boolean}|null}
+ *   `uncertain` is set when only a date was found (noon default) — callers may ask to confirm time.
  */
 export function extractWhenFromText(title, body = '', opts = {}) {
   const parseOpts = {baseMs: opts.baseMs};
@@ -207,6 +208,7 @@ export function extractWhenFromText(title, body = '', opts = {}) {
       return {
         ms,
         matched: clock ? `${datePhrase} ${clock}` : datePhrase,
+        ...(clock ? {} : {uncertain: true}),
       };
     }
   }
@@ -223,13 +225,13 @@ export function extractWhenFromText(title, body = '', opts = {}) {
     if (hit) return hit;
   }
 
-  // Date-only noon fallback
+  // Date-only noon fallback — mark uncertain so the bot can ask for a clock time.
   for (const row of scored) {
-    if (row.onlyDate) return row.hit;
+    if (row.onlyDate) return {...row.hit, uncertain: true};
   }
   if (dateParts) {
     const ms = combineDateAndTime(dateParts, null, parseOpts);
-    if (ms != null) return {ms, matched: datePhrase};
+    if (ms != null) return {ms, matched: datePhrase, uncertain: true};
   }
 
   // Last resort: phrases from truncated body blob

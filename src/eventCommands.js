@@ -3,7 +3,8 @@
 import {randomBytes} from 'node:crypto';
 import {addEvent, getEvent, listEvents, updateEvent} from './eventStore.js';
 import {parseEventOptions} from './eventOptions.js';
-import {formatWhen, parseWhen} from './time.js';
+import {formatWhen, parseDateOnly, parseTimeFragment, parseWhen} from './time.js';
+import {extractWhenFromText} from './extractWhen.js';
 import {
   formatPingLabelsSafe,
   NO_PING_MENTIONS,
@@ -60,7 +61,7 @@ Calendar events (no recording). Synced to Gather.
 • \`${PREFIX}event forums\` / \`${PREFIX}event forums backfill\` — watched forums + import future threads
 • \`${PREFIX}event off\` / \`${PREFIX}event on\` / \`${PREFIX}event status\` — managers: disable/enable events in this community
 
-Reminders and “event now” ping ✅ RSVPs plus the original poster (not role pings). The schedule announce may still ping a role after you confirm.
+Reminders and “event now” ping ✅ RSVPs plus the original poster (not role pings). Before the RSVP announce, the bot asks you to confirm a role ping — and the start time too if it was missing or unclear.
 
 **Subscribe**
 ${verified ? `• Site: ${gatherPublicUrl()} (Fluxer login; guild membership required)\n` : ''}• ${helpText}
@@ -191,10 +192,11 @@ export async function handleEventCommand(client, message, sub, rest) {
       return;
     }
     const rows = listEvents()
-      .filter((e) => ['scheduled', 'notified', 'pending_announce'].includes(e.status) && e.startAt > Date.now() - 60_000)
+      .filter((e) => ['scheduled', 'notified', 'pending_announce'].includes(e.status))
+      .filter((e) => !e.startAt || e.startAt > Date.now() - 60_000 || e.awaitingWhen)
       .filter((e) => e.guildId === message.guildId)
       .filter((e) => !String(e.id).startsWith('ask-') && !String(e.sourceThreadId || '').startsWith('ask:'))
-      .sort((a, b) => a.startAt - b.startAt)
+      .sort((a, b) => (a.startAt || Number.MAX_SAFE_INTEGER) - (b.startAt || Number.MAX_SAFE_INTEGER))
       .slice(0, 15);
     if (!rows.length) {
       await message.reply('No upcoming events.');
@@ -204,8 +206,14 @@ export async function handleEventCommand(client, message, sub, rest) {
       rows.map(async (e) => {
         const calUrl = await calendarUrlForDisplay(e.gatherUrl);
         const cal = calUrl ? ` · [calendar](${calUrl})` : '';
-        const pending = e.status === 'pending_announce' ? ' · _awaiting ping confirm_' : '';
-        return `• \`#${e.id}\` **${e.title}** — ${formatWhen(e.startAt)}${cal}${pending}`;
+        let pending = '';
+        if (e.status === 'pending_announce') {
+          if (e.awaitingWhen || !e.startAt) pending = ' · _awaiting when + ping_';
+          else if (e.timeUncertain) pending = ' · _awaiting time confirm + ping_';
+          else pending = ' · _awaiting ping confirm_';
+        }
+        const whenLabel = e.startAt ? formatWhen(e.startAt) : '_time TBD_';
+        return `• \`#${e.id}\` **${e.title}** — ${whenLabel}${cal}${pending}`;
       }),
     );
     const body = lines.join('\n');
@@ -401,13 +409,32 @@ export async function handleEventCommand(client, message, sub, rest) {
     }
     const firstIsWhen = !/^(title|desc|description|voice|vc|reminders|alerts?|ping|roles?|mention|when|time)\b/i.test(pieces[0]);
     let opts = parseEventOptions(firstIsWhen ? pieces.slice(1) : pieces);
+    let whenText = opts.whenText || (firstIsWhen ? pieces[0] : '');
     let when = null;
-    if (opts.whenText) when = parseWhen(opts.whenText.split(/\s+/));
-    if (!when && firstIsWhen) when = parseWhen(pieces[0].split(/\s+/));
-    if (!when || when < Date.now() - 60_000) {
-      await message.reply('Could not parse that time (America/New_York). Try `Saturday 8pm` or `December 20 7 PM`.');
-      return;
+    let timeUncertain = false;
+    if (whenText) {
+      const extracted = extractWhenFromText(whenText, '', {baseMs: Date.now()});
+      if (extracted?.ms && extracted.ms > Date.now() - 60_000) {
+        when = extracted.ms;
+        timeUncertain = Boolean(extracted.uncertain);
+      } else {
+        when = parseWhen(whenText.split(/\s+/));
+        if (when && when > Date.now() - 60_000) {
+          // Date-only phrases parse as noon — treat as uncertain so we ask in the ping reply.
+          const dateOnly = parseDateOnly(whenText);
+          const hasClock =
+            parseTimeFragment(whenText) != null ||
+            /\b\d{1,2}\s*(am|pm)\b/i.test(whenText) ||
+            /\b\d{1,2}:\d{2}\b/.test(whenText) ||
+            /\b(tonight|today|tomorrow)\b/i.test(whenText);
+          if (dateOnly && !hasClock) timeUncertain = true;
+        } else {
+          when = null;
+        }
+      }
     }
+    // Missing/unparseable when is OK — ask in the same reply as the ping confirm.
+    const awaitingWhen = !when;
     if (!opts.title) {
       await message.reply('Please include `title:Name`.');
       return;
@@ -455,6 +482,8 @@ export async function handleEventCommand(client, message, sub, rest) {
       title: opts.title,
       description: opts.description || '',
       startAt: when,
+      awaitingWhen,
+      timeUncertain,
       guildId: message.guildId,
       channelId: message.channelId,
       announceChannelId: announceId,
@@ -470,14 +499,14 @@ export async function handleEventCommand(client, message, sub, rest) {
       awaitingPingFrom: message.author.id,
       awaitingPingUntil: now + PING_ASK_MS,
       awaitingPingChannelId: message.channelId,
-      remindMinutes: defaultRemindMinutes(when, opts),
+      remindMinutes: when ? defaultRemindMinutes(when, opts) : [],
       remindAtStart: opts.remindAtStartOpt == null ? true : !!opts.remindAtStartOpt,
       sentReminders: {},
       createdAt: now,
     });
 
     let gatherNote = '';
-    if (gatherConfigured()) {
+    if (gatherConfigured() && when && !awaitingWhen) {
       const sync = await syncEventToGather(event);
       if (sync.ok) {
         updateEvent(event.id, {gatherEventId: sync.gatherEventId, gatherUrl: sync.gatherUrl});
@@ -490,10 +519,13 @@ export async function handleEventCommand(client, message, sub, rest) {
       }
     }
 
-    // Reply to the schedule command so Fluxer notifies the creator about the ping ask.
+    // Reply to the schedule command so Fluxer notifies the creator about the when/ping ask.
+    const whenLine = awaitingWhen
+      ? `Scheduled event \`#${event.id}\` **${event.title}** (start time TBD).`
+      : `Scheduled event \`#${event.id}\` **${event.title}** for **${formatWhen(event.startAt)}**.`;
     const askMsg = await message.reply({
       content:
-        `Scheduled event \`#${event.id}\` **${event.title}** for **${formatWhen(event.startAt)}**.` +
+        whenLine +
         (opts.voiceChannelId ? ` Voice (location): <#${opts.voiceChannelId}>.` : '') +
         gatherNote +
         `\n\n${buildPingAskContent(event)}`,

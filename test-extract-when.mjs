@@ -70,6 +70,15 @@ const openHouse = extractWhenFromText(
   {baseMs: Date.parse('2026-12-01T12:00:00-05:00')},
 );
 assertEt(openHouse?.ms, 2026, 12, 5, 12, 0, 'Open House 12/5 noon');
+assert(openHouse?.uncertain === true, 'Open House 12/5 date-only should be uncertain');
+
+const dateOnlyDec = extractWhenFromText('Meetup', 'December 20', {
+  baseMs: Date.parse('2026-12-01T12:00:00-05:00'),
+});
+assertEt(dateOnlyDec?.ms, 2026, 12, 20, 12, 0, 'December 20 noon');
+assert(dateOnlyDec?.uncertain === true, 'December 20 date-only should be uncertain');
+
+assert(future?.uncertain !== true, 'Saturday 8pm should not be uncertain');
 
 const lynchburg = extractWhenFromText(
   'Lynchburg 12/03 Meetup',
