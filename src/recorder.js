@@ -264,14 +264,9 @@ async function joinRecordingChannel(voiceManager, channel, title) {
   }
 
   try {
-    try {
-      const connection = await voiceManager.join(channel, {speaker: true});
-      return {connection, createdStage};
-    } catch (err) {
-      console.warn('stage speaker join failed; joining as audience', channel.id, err?.message || err);
-      const connection = await voiceManager.join(channel, {speaker: false});
-      return {connection, createdStage};
-    }
+    // Audience still receives every speaker's audio, without a (muted) speaker tile.
+    const connection = await voiceManager.join(channel, {speaker: false});
+    return {connection, createdStage};
   } catch (err) {
     if (createdStage) {
       await endStageInstance(channel, 'Meeting join failed');

@@ -47,7 +47,7 @@ Calendar-only events (description, role pings, RSVP, no recording): \`${PREFIX}e
 2. Run \`${PREFIX}${CMD} start\` (optional: \`voice:#channel\` \`notes:#channel-or-forum\` \`title:Name\`).
 3. Talk as usual (on a stage, speak as a **speaker** — audience audio is not recorded).
 4. Run \`${PREFIX}${CMD} stop\` — notes go to the notes channel/forum as a Word doc. The transcript and summary name each speaker by their Fluxer account.
-On a stage, the bot joins as a speaker when it can (\`MUTE_MEMBERS\` / stage moderator). If the stage is not live yet, it starts one using the meeting title.
+On a stage, the bot listens from the audience (it never takes a speaker spot). If the stage is not live yet, it starts one using the meeting title.
 Recording also stops on its own after **5 minutes** with no human speakers left (audience-only on a stage does not keep it going; the bot alone does not count).
 If the bot leaves mid-meeting: \`${PREFIX}${CMD} rejoin\` (or run \`start\` again).
 A scheduled meeting starts on its own when its creator, or someone with a role that meeting pings, is in its voice/stage channel. That begins up to **30 minutes** before the start time. \`!meeting stop\` still ends it.
